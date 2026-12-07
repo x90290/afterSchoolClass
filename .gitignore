@@ -1,0 +1,15 @@
+# 公開リポジトリ向けのホワイトリスト方式：既定ですべて無視し、配布ファイルだけを許可する。
+# data/・.deploy-backups/・api.php・*.ics など個人データや旧 API は、誤って add しても追跡されない。
+# 配布ファイルを増やすときは、下の許可リストに 1 行足すこと（sw.js の CORE_SHELL とも揃える）。
+*
+
+!.gitignore
+!README.md
+!index.html
+!sync-core.js
+!gh-store.js
+!lock.js
+!sw.js
+!manifest.json
+!icon-192.png
+!icon-512.png

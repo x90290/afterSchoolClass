@@ -196,6 +196,10 @@ textarea{font-weight:500;line-height:1.6;resize:vertical}
 }
 .view-toggle button.sel{border-color:var(--pink);background:var(--pink-soft);color:var(--ink)}
 .sum-line{font-size:12px;color:var(--ink-soft);text-align:center;margin:-4px 0 12px}
+.pack-total{font-size:13px;color:var(--ink-soft);margin:6px 0}
+.pack-total b{color:var(--ink);white-space:nowrap}
+#rec-status-row{margin-top:10px}
+.rec.rec-only{margin-top:8px}
 .stat-card{
   background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);
   border:2px solid #fff;margin-bottom:12px;overflow:hidden;
@@ -529,7 +533,11 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
       </div>
 
       <label class="fld">上課日期</label>
-      <input type="date" id="rec-date">
+      <input type="date" id="rec-date" onchange="syncRecDateMode()">
+      <div class="type-row" id="rec-status-row" style="display:none">
+        <button class="type-btn sel" data-rs="attended" onclick="pickRecStatus('attended')">出席</button>
+        <button class="type-btn" data-rs="absent" onclick="pickRecStatus('absent')">缺席</button>
+      </div>
 
       <div id="rec-group" style="display:none">
         <label class="fld">上了幾堂</label>
@@ -573,7 +581,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
 
       <button class="big-btn" id="rec-save" onclick="saveRecord()">記下來!</button>
       <button class="big-btn alt" id="rec-extra" data-act="extra-book" onclick="bookExtraFromForm()" style="margin-top:12px">📌 預約到課表</button>
-      <div class="dur-hint">未來的臨時加課請用「預約到課表」，當天再到課表記出席。</div>
+      <div class="dur-hint" id="rec-mode-hint">今天已經上完的課按「記下來!」；之後才要上的課按「預約到課表」。</div>
     </div>
   </div>
 
@@ -595,7 +603,6 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
     <button id="vt-cal" onclick="setView('cal')">🗓️ 日曆</button>
   </div>
   <div class="sum-line" id="stat-sum"></div>
-  <div id="stat-pack"></div>
   <div id="stat-list"></div>
   <div id="stat-cal" style="display:none">
     <div class="cal">
@@ -606,6 +613,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
       <div id="cal-detail-list"></div>
     </div>
   </div>
+  <div id="stat-pack"></div>
 </section>
 
 <!-- ===== 作業 ===== -->
@@ -760,7 +768,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
     <button class="big-btn" onclick="addCourse()">加入課表!</button>
     </div>
   </div>
-  <div class="app-version">版本 8.7.0</div>
+  <div class="app-version">版本 8.8.0</div>
 </section>
 
 </main>
@@ -919,7 +927,7 @@ document.addEventListener('click',event=>{
   if(!target) return;
   const action = target.dataset && target.dataset.act;
   const inline = target.getAttribute('onclick') || '';
-  const mutatingAction = ['check','undo','finish','restore','del','lesson-status','lesson-move','pack-buy','pack-cancel','extra-book','extra-edit','extra-cancel'].includes(action);
+  const mutatingAction = ['check','undo','finish','restore','del','lesson-status','lesson-move','pack-buy','pack-cancel','extra-book','extra-edit','extra-cancel','rec-dup-add'].includes(action);
   const mutatingInline = /saveRecord|saveRecEdit|saveHwEdit|saveCourseEdit|addHwDirect|addCourse|importBackup|addPackBuy|openPackBuy|openChangePass|openChangeTarget|onBioToggle/.test(inline);
   if(mutatingAction || mutatingInline || target.classList.contains('del')){
     event.preventDefault();
@@ -1692,11 +1700,23 @@ function scheduledOccurrences(from, to){
   });
   return out.sort((a,b)=>a.d.localeCompare(b.d)||(a.s||'').localeCompare(b.s||'')||a.key.localeCompare(b.key));
 }
+/* 課表に対応する場次が無い紀錄（課表変更で孤児になった回・手動補登・削除済み課程など）を期間内から拾う。
+   occItems は同じ期間の scheduledOccurrences の結果（場次カードで既に表示される紀錄を除くため）。
+   日付・開始時刻・id の順に並べる（順序を安定させる） */
+function recordOnlyItems(from, to, occItems){
+  if(!from || !to || from>to) return [];
+  const shown=new Set((occItems||[]).map(o=>o.key));
+  return DB.records.filter(r=>r.d>=from && r.d<=to && !(r.occ && shown.has(r.occ)))
+    .sort((a,b)=>a.d.localeCompare(b.d)||String(a.s||'').localeCompare(String(b.s||''))||String(a.id).localeCompare(String(b.id)));
+}
 function recordForOccurrence(key){ return DB.records.find(r=>r.occ===key); }
 function upsertOccurrence(o, status, memo){
   if(!validMemo(occurrenceMemo(o,memo))) return false;
   const next = occurrenceRecord(o,status,'manual',memo);
   const current = recordForOccurrence(o.key);
+  // 結算標記（src==='quota'）の紀錄は、状態を変えない上書き（備註だけの更新）では保つ（saveRecEdit と同じ規則）。
+  // manual にすると結算済みの調課が額度に数え直されてしまう
+  if(current && current.src==='quota' && (current.st||'attended')===status) next.src='quota';
   if(current){
     const i=DB.records.indexOf(current); next.id=current.id; DB.records[i]=next;
   }else DB.records.push(next);
@@ -1852,7 +1872,7 @@ function extraWriteBlocked(){
    selfId は更新時の自分自身（同課程・同型態・同日の重複判定から除く） */
 function validateExtraInput(cid,t,d,s,e,n,m,selfId){
   if(!d){ toast('日期還沒選唷'); return null; }
-  if(d<todayStr()){ toast('預約日期不能早於今天'); return null; }
+  if(d<todayStr()){ toast('預約日期不能早於今天；已上完的課請用「手動新增課程紀錄」補登'); return null; }
   const out={d};
   if(t==='p'){
     if(!s||!e){ toast('開始和結束時間都要填唷'); return null; }
@@ -2343,14 +2363,39 @@ function renderTodaySchedule(){
   if(title) title.textContent = week ? '📅 這週預定的課程' : '📅 今天預定的課程';
   const [from,to]=scheduleRange();
   const items=scheduledOccurrences(from,to);
-  if(!items.length){
+  const recOnly=recordOnlyItems(from,to,items);  // 場次の無い紀錄も同じ枠に出す
+  if(!items.length && !recOnly.length){
     // 臨時開課の課程数：いずれかの種類に固定課表（sch 項目）が無い課程を数える（團體固定・個人臨時も含む）
     const unset=DB.courses.filter(c=>courseTypeList(c.types).some(t=>!(Array.isArray(c.sch)?c.sch:[]).some(x=>x&&x.t===t))).length;
     box.innerHTML='<div class="empty"><span class="face">🌤️</span>'+(week?'這週':'今天')+'沒有預定課程'+(unset?'，另有 '+unset+' 門臨時開課的課程（無固定時間）':'')+'</div>';
     return;
   }
   box.innerHTML='';
-  renderOccurrenceCards(box, items, today, {dayHead:week});
+  renderScheduleDays(box, items, recOnly, today, week);
+}
+/* 場次カードと「場次の無い紀錄」を日付順に並べる。dayHead=true（週表示）なら日付ごとに .day-head を入れる。
+   紀錄しか無い日にも見出しを出すため、見出しはここで作る（renderOccurrenceCards 側の dayHead は使わない） */
+function renderScheduleDays(box, items, recOnly, today, dayHead){
+  const days=[...new Set(items.map(o=>o.d).concat(recOnly.map(r=>r.d)))].sort();
+  days.forEach(d=>{
+    if(dayHead){
+      const head=document.createElement('div');
+      head.className='day-head'+(d===today?' is-today':'');
+      head.textContent=fmtDate(d)+(d===today?'・今天':'');
+      box.appendChild(head);
+    }
+    renderOccurrenceCards(box, items.filter(o=>o.d===d), today, {dayHead:false});
+    appendRecordOnlyRows(box, recOnly.filter(r=>r.d===d));
+  });
+}
+/* 場次の無い紀錄を「最近的紀錄」と同じ行（createRecRow）で追記する。
+   結算標記（src==='quota'）の紀錄は調課額度の計算に使うため、ここからは編集させない */
+function appendRecordOnlyRows(box, recs){
+  recs.forEach(r=>{
+    const row=createRecRow(r,{edit:r.src!=='quota', time:true});
+    row.classList.add('rec-only');
+    box.appendChild(row);
+  });
 }
 /* 予定カードを box に追記する（box は空にしない。空にするのは呼び出し側の責任）。
    dayHead=true なら日付が変わるごとに .day-head を挿入する（週表示用） */
@@ -2402,6 +2447,9 @@ function renderScheduleMonth(box, today){
   const items=scheduledOccurrences(from,to);
   const byDay={};
   items.forEach(o=>{ (byDay[o.d]=byDay[o.d]||[]).push(o); });
+  // 場次の無い紀錄（課表変更前の回・手動補登など）も格子の点と選択日の一覧に含める
+  const recByDay={};
+  recordOnlyItems(from,to,items).forEach(r=>{ (recByDay[r.d]=recByDay[r.d]||[]).push(r); });
   const hols=jpHolidays(schedY);
   box.innerHTML='';
   // 月ナビ（年の上下限では矢印を無効化）
@@ -2427,20 +2475,21 @@ function renderScheduleMonth(box, today){
   for(let d=1; d<=daysInMonth; d++){
     const ds=schedY+'-'+String(schedM).padStart(2,'0')+'-'+String(d).padStart(2,'0');
     const os=byDay[ds]||[];
+    const rs=recByDay[ds]||[];
     const wd=new Date(schedY, schedM-1, d).getDay();
     const hol=hols[ds];
     const cell=document.createElement('button');
     cell.type='button';
     cell.className='cal-day'
-      +(os.length?' has':'')
+      +((os.length||rs.length)?' has':'')
       +(ds===today?' today':'')
       +(ds===schedSelDay?' sel':'')
       +(wd===0?' sun':(wd===6?' sat':''))
       +(hol?' hol':'');
     let dots='';
-    if(os.length){
-      // 統計頁と同じルール：課程で重複排除、最多 3 点、4 種以上は「+」
-      const cs=[...new Set(os.map(o=>o.cid))].slice(0,4);
+    if(os.length||rs.length){
+      // 統計頁と同じルール：課程で重複排除、最多 3 点、4 種以上は「+」（削除済み課程の紀錄は課名で区別する）
+      const cs=[...new Set(os.map(o=>o.cid).concat(rs.map(r=>courseById(r.cid)?r.cid:'legacy:'+r.c)))].slice(0,4);
       dots='<span class="cal-dots">'+
         cs.slice(0,3).map(id=>{
           const c=courseById(id)||{ci:5};
@@ -2463,13 +2512,15 @@ function renderScheduleMonth(box, today){
   head.textContent=fmtDate(schedSelDay)+(schedSelDay===today?'・今天':'')+(selHol?'・🎌 '+selHol:'')+offHeadText(schedSelDay);
   box.appendChild(head);
   const sel=byDay[schedSelDay]||[];
-  if(!sel.length){
+  const selRecs=recByDay[schedSelDay]||[];
+  if(!sel.length && !selRecs.length){
     const e=document.createElement('div'); e.className='empty'; e.style.padding='10px 0';
     e.textContent='這天沒有預定課程';
     box.appendChild(e);
     return;
   }
   renderOccurrenceCards(box, sel, today, {dayHead:false});
+  appendRecordOnlyRows(box, selRecs);
 }
 /* 調課列表（予定枠の第 4 表示）。週・月表示に出ない先の調課や日付未定の調課を一覧できるようにする */
 function renderMoveList(box, items){
@@ -2646,7 +2697,8 @@ function openRecEdit(id){
       '<div class="time-row"><div><label class="fld">新的開始時間</label><input type="time" id="md-move-s" value="'+esc(moveStart)+'"></div>'+ 
       '<div><label class="fld">新的結束時間</label><input type="time" id="md-move-e" value="'+esc(moveEnd)+'"></div></div></div>'+ 
     '<label class="fld">才藝課</label>'+
-    '<select id="md-c"'+(r.occ?' disabled':'')+'>'+courseOptions(r.cid)+'</select>'+
+    // 課程が既に削除されている紀錄は「已刪除」の選択肢（値は空）を先頭に置き、保存時に別の課程へ付け替わらないようにする
+    '<select id="md-c"'+(r.occ?' disabled':'')+'>'+(courseById(r.cid)?'':'<option value="" selected>（已刪除）'+esc(courseName(r))+'</option>')+courseOptions(r.cid)+'</select>'+
     '<label class="fld">型態</label>'+
     '<div class="type-row" style="margin-top:2px">'+
       '<button class="type-btn'+(r.t==='g'?' sel':'')+'" data-mt="g" onclick="mdPickType(\'g\')"'+(r.occ?' disabled':'')+'>👭 團體課</button>'+ 
@@ -2694,14 +2746,16 @@ function saveRecEdit(){
   if(!r) return gone('筆紀錄');
   const originalDate=r.d, originalOcc=r.occ;
   const cid = document.getElementById('md-c').value;
-  const course = courseById(cid);
+  const keepCourse = cid==='' && !courseById(r.cid);  // 削除済み課程で「已刪除」のまま：元の cid／c を保つ
+  const course = keepCourse ? null : courseById(cid);
   const d = document.getElementById('md-d').value;
-  if(!course){ toast('請重新選擇課程'); return; }
+  if(!keepCourse&&!course){ toast('請重新選擇課程'); return; }
   if(!d){ toast('日期還沒選唷'); return; }
+  if(keepCourse&&mdRecStatus==='rescheduled'){ toast('已刪除課程的紀錄不能調課'); return; }
   if(mdRecStatus==='rescheduled'&&String(r.occ||'').startsWith('x:')){ toast('臨時加課請在課表上用「改日期」或「取消預約」'); return; }
   // 未来日の出席は認めない（缺席は事前記録として残せる）
   if(mdRecStatus==='attended'&&d>todayStr()){ toast('未來的課不能記成出席'); return; }
-  const next=Object.assign({},r,{cid:course.id,c:course.name,t:mdRecType,d});
+  const next=Object.assign({},r,keepCourse?{t:mdRecType,d}:{cid:course.id,c:course.name,t:mdRecType,d});
   if(mdRecType==='g'){
     const n = parseInt(document.getElementById('md-n').value,10);
     if(!(n>=1 && n<=9)){ toast('堂數要在 1~9 之間唷'); return; }
@@ -2728,7 +2782,9 @@ function saveRecEdit(){
     moveOccurrence(moveSource,to,moveStart,moveEnd,m,r,undecided);
     return;
   }
-  next.st=mdRecStatus; next.src='manual';
+  // 結算標記（src==='quota'）は状態も日付も変えない編集（備註だけ等）では保つ：manual にすると調課額度が数え直されてしまう
+  const keepSrc = r.src==='quota' && mdRecStatus===(r.st||'attended') && d===originalDate;
+  next.st=mdRecStatus; if(!keepSrc) next.src='manual';
   if(m) next.m = m; else delete next.m;
   touch(next);
   DB.records[DB.records.indexOf(r)]=next;
@@ -4104,6 +4160,7 @@ function pickCourse(id){
   renderChips();
   document.getElementById('rec-form').style.display = 'block';
   document.getElementById('rec-date').value = todayStr();
+  syncRecDateMode();
   const row = document.getElementById('rec-type-row');
   if(c.types==='gp'){
     row.style.display = 'flex'; selType = null;
@@ -4146,7 +4203,9 @@ function pickHwMode(m){
   hwMode = m;
   document.querySelectorAll('[data-hm]').forEach(b=>b.classList.toggle('sel', b.dataset.hm===m));
 }
-function saveRecord(){
+/* force===true：同日の既存紀錄があっても「もう一堂」として追加する（重複確認の窓から呼ぶ） */
+function saveRecord(force){
+  if(extraWriteBlocked()) return;   // 読み取り専用タブ・阻擋状態では書き込まない
   if(!selCourse){ toast('先選一個課程唷'); return; }
   const selectedCourse = courseById(selCourse);
   if(!selectedCourse){ toast('選擇的課程已不存在'); return; }
@@ -4155,15 +4214,17 @@ function saveRecord(){
   if(!d){ toast('日期還沒選唷'); return; }
   // 未来日の即時紀錄は出席扱いになり正式データに未来紀錄が残るため拒否する（予約は「預約到課表」へ）
   if(d>todayStr()){ toast('未來的課請用「預約到課表」'); return; }
+  // 缺席で記せるのは過去日の補登だけ（画面の表示ではなく、保存時点の日付で判定し直す）
+  const st = (d<todayStr() && recStatus==='absent') ? 'absent' : 'attended';
   let r;
   if(selType==='g'){
-    r = {id:uid('r'), u:now(), d, cid:selectedCourse.id, c:selectedCourse.name, t:'g', n:count, st:'attended', src:'manual'};
+    r = {id:uid('r'), u:now(), d, cid:selectedCourse.id, c:selectedCourse.name, t:'g', n:count, st, src:'manual'};
   }else{
     const s = document.getElementById('rec-start').value;
     const e = document.getElementById('rec-end').value;
     if(!s || !e){ toast('開始和結束時間都要填唷'); return; }
     if(!validTimeRange(s,e)){ toast('結束時間要在開始之後唷'); return; }
-    r = {id:uid('r'), u:now(), d, cid:selectedCourse.id, c:selectedCourse.name, t:'p', s, e, st:'attended', src:'manual'};
+    r = {id:uid('r'), u:now(), d, cid:selectedCourse.id, c:selectedCourse.name, t:'p', s, e, st, src:'manual'};
   }
   // 当日の未登録場次に結び付ける：0 件→独立紀錄、1 件→結合、複数→個人課は s/e 完全一致の 1 件だけ結合、それ以外は拒否
   const candidates=scheduledOccurrences(d,d).filter(o=>o.cid===selectedCourse.id && o.t===selType && !recordForOccurrence(o.key));
@@ -4182,19 +4243,25 @@ function saveRecord(){
   const hwTxt = document.getElementById('rec-hw-txt').value.trim();
   if(hwOn && !hwTxt){ toast('作業內容還沒填唷'); return; }
 
+  // 場次に結び付かない紀錄を足す前に、同じ日・同課程・同型態の既存紀錄を確かめる。
+  // 固定課程の過去日は自動補登済みのことが多く、そのまま足すと同じ回を二重に数える（缺席に直したい場合は既存を編集する）
+  if(!pending && force!==true){
+    const same=DB.records.filter(x=>x.d===d && x.cid===selectedCourse.id && x.t===selType);
+    if(same.length){ openRecDupChoice(same); return; }
+  }
   DB.records.push(r);
-  let msg = '記好了!⭐';
+  let msg = st==='absent' ? '已補登缺席' : '記好了!⭐';
   if(hwOn && hwTxt){
     DB.homeworks.push({
       id: uid('h'), u: now(),
       cid:selectedCourse.id, c:selectedCourse.name, d, txt:hwTxt, mode:hwMode, done:false, logs:[], dl:[]
     });
-    msg = '記好了!作業也加進打卡清單囉 ⭐';
+    msg = st==='absent' ? '已補登缺席，作業也加進打卡清單囉' : '記好了!作業也加進打卡清單囉 ⭐';
   }
-  msg+=packNote(selectedCourse.id,selType);
+  if(st==='attended') msg+=packNote(selectedCourse.id,selType);
   save();
   toast(msg);
-  selCourse=null; selType=null; count=1; hwMode='d';
+  selCourse=null; selType=null; count=1; hwMode='d'; recStatus='attended';
   document.getElementById('rec-form').style.display='none';
   document.getElementById('rec-start').value='';
   document.getElementById('rec-end').value='';
@@ -4203,7 +4270,53 @@ function saveRecord(){
   document.getElementById('rec-hw-txt').value='';
   document.getElementById('rec-hw-extra').classList.remove('show');
   pickHwMode('d');
-  renderChips(); renderRecent();
+  // 補登した紀錄は同じ頁の課表・剩餘堂數にもすぐ反映する
+  renderChips(); refreshAll();
+}
+/* ===== 補登（過去日の紀錄）：日付に応じてフォームを切り替える ===== */
+let recStatus = 'attended';   // 補登時の状態（過去日のときだけ缺席を選べる）
+function pickRecStatus(st){
+  recStatus = st==='absent' ? 'absent' : 'attended';
+  document.querySelectorAll('#rec-status-row [data-rs]').forEach(b=>b.classList.toggle('sel', b.dataset.rs===recStatus));
+}
+/* 'past'＝補登（出席／缺席を選ぶ）、'today'＝記録と予約の両方、'future'＝予約のみ */
+function recDateMode(d){
+  const t=todayStr();
+  return (!d||d===t) ? 'today' : (d<t ? 'past' : 'future');
+}
+function syncRecDateMode(){
+  const mode=recDateMode(document.getElementById('rec-date').value);
+  // 過去日以外では缺席の選択を持ち越さない（隠れた状態が今日の保存に効かないようにする）
+  if(mode!=='past') pickRecStatus('attended');
+  const row=document.getElementById('rec-status-row');
+  const saveBtn=document.getElementById('rec-save');
+  const extraBtn=document.getElementById('rec-extra');
+  const hint=document.getElementById('rec-mode-hint');
+  if(row) row.style.display = mode==='past' ? 'flex' : 'none';
+  if(saveBtn){
+    saveBtn.style.display = mode==='future' ? 'none' : '';
+    saveBtn.textContent = mode==='past' ? '補登這堂課' : '記下來!';
+  }
+  if(extraBtn) extraBtn.style.display = mode==='past' ? 'none' : '';
+  if(hint) hint.textContent = mode==='past' ? '過去的課會直接補登成紀錄，並顯示在課表上。'
+    : (mode==='future' ? '未來的臨時加課請用「預約到課表」，當天再到課表記出席。'
+                       : '今天已經上完的課按「記下來!」；之後才要上的課按「預約到課表」。');
+}
+/* 同じ日に既存の紀錄があるときの選択窓：既存を直す（✎）か、別の一堂として足すか */
+function openRecDupChoice(same){
+  openModal(
+    '<h3>📌 這天已經有紀錄了</h3>'+
+    '<div class="schedule-note">要更正（例如改成缺席）請按 ✎ 修改原本那一筆，才不會同一堂課算兩次。</div>'+
+    '<div id="md-dup-list"></div>'+
+    '<div class="modal-btns">'+
+      '<button class="cancel" onclick="closeModal()">取消</button>'+
+      '<button type="button" class="big-btn" id="md-dup-add" data-act="rec-dup-add">另外再加一堂</button>'+
+    '</div>'
+  );
+  const list=document.getElementById('md-dup-list');
+  // 結算標記（quota）の紀錄は編集させない
+  same.forEach(x=>list.appendChild(createRecRow(x,{edit:x.src!=='quota', time:true})));
+  document.getElementById('md-dup-add').onclick=()=>{ closeModal(); saveRecord(true); };
 }
 /* 紀錄頁のフォーム内容で臨時加課を課表へ予約する（作業欄は扱わない） */
 function bookExtraFromForm(){
@@ -4214,6 +4327,8 @@ function bookExtraFromForm(){
   const f={cid:selectedCourse.id,t:selType,d:document.getElementById('rec-date').value,m:document.getElementById('rec-memo').value};
   if(selType==='g') f.n=count;
   else{ f.s=document.getElementById('rec-start').value; f.e=document.getElementById('rec-end').value; }
+  // 過去日は予約ではなく補登（ボタンは隠しているが、関数側でも案内する）
+  if(f.d && f.d<todayStr()){ toast('過去的課請按「補登這堂課」'); return; }
   if(!addExtra(f)) return;
   toast('已預約到課表，當天再記出席');
   selCourse=null; selType=null; count=1;
@@ -4231,7 +4346,9 @@ function createRecRow(r, opts){
   // 休假範囲内に残った紀錄は一目で分かるよう注記（残っている理由は休假の後付けなど）
   const onLeave=!!r.occ&&courseOnLeave(courseById(r.cid),r.d,r.t);
   const onOff=!!r.occ&&courseOffOn(courseById(r.cid),r.d);  // 停課日に残った紀錄の注記
-  const detail = (attended?'出席':'缺席')+'・'+(r.t==='g' ? '團體課' : '個人課 '+esc(r.s)+'–'+esc(r.e))+(onLeave?'・🏖️ 休假期間':'')+(onOff?'・🚫 停課日':'');
+  // opts.time：課表に並べる行では團體課も紀錄時点の時刻を出す（時刻を持たない紀錄は堂数だけ。現在の課表時刻では補わない）
+  const groupTime = opts.time&&r.s&&r.e ? ' '+esc(r.s)+'–'+esc(r.e) : '';
+  const detail = (attended?'出席':'缺席')+'・'+(r.t==='g' ? '團體課'+groupTime : '個人課 '+esc(r.s)+'–'+esc(r.e))+(onLeave?'・🏖️ 休假期間':'')+(onOff?'・🚫 停課日':'');
   const amt = attended ? (r.t==='g' ? r.n+' 堂' : fmtH(hoursOf(r))+' 小時') : '缺席';
   const div = document.createElement('div');
   div.className = 'rec';
@@ -4291,13 +4408,22 @@ function renderStats(){
     const attended=recs.filter(r=>(r.st||'attended')==='attended');
     const days = new Set(attended.map(r=>r.d)).size;
     const absent=recs.length-attended.length;
-    sumEl.textContent = '這個月一共上課 '+days+' 天，'+attended.length+' 筆出席'+(absent?'、'+absent+' 筆缺席':'')+' 🌟';
+    // 単位は下のカードと同じ（團體＝堂数の合計、個人＝時間の合計、缺席＝回数）
+    const g = attended.filter(r=>r.t==='g').reduce((s,r)=>s+(r.n||0),0);
+    const p = attended.filter(r=>r.t==='p').reduce((s,r)=>s+hoursOf(r),0);
+    const parts = [];
+    if(g>0) parts.push('團體 '+g+' 堂');
+    if(p>0) parts.push('個人 '+fmtH(p)+' 小時');
+    sumEl.textContent = '這個月一共上課 '+days+' 天'+(parts.length?'：'+parts.join('・'):'')+(absent?'（缺席 '+absent+' 次）':'')+' 🌟';
   }
-  // 堂数制の課程は累計（起算日以降）の使用・残数を摘要の下に出す
+  // 堂数制の課程は累計（起算日以降）の使用・残数を月別の一覧の下に出す。選択月とは独立なので見出しで明示する
   const packEl = document.getElementById('stat-pack');
-  if(packEl) packEl.innerHTML = DB.courses.map(c=>({c,st:packInfoFor(c.id)})).filter(x=>x.st).map(x=>
-    [['g','團體'],['p','個人']].filter(pl=>x.st[pl[0]].show).map(pl=>
-      '<div class="sum-line">🎫 '+esc(x.c.name)+'・'+pl[1]+' 已上 '+x.st[pl[0]].used+' 堂・剩 '+x.st[pl[0]].remaining+' 堂</div>').join('')).join('');
+  if(packEl){
+    const lines = DB.courses.map(c=>({c,st:packInfoFor(c.id)})).filter(x=>x.st).map(x=>
+      [['g','團體'],['p','個人']].filter(pl=>x.st[pl[0]].show).map(pl=>
+        '<div class="pack-total"><b>'+esc(x.c.name)+'・'+pl[1]+'</b>　剩 '+x.st[pl[0]].remaining+' 堂'+esc(packTotalsText(x.st[pl[0]],packSinceText(x.c)))+'</div>').join('')).join('');
+    packEl.innerHTML = lines ? '<div class="card"><h2>🎫 堂數方案（累計，不隨月份切換）</h2>'+lines+'</div>' : '';
+  }
   document.getElementById('stat-list').style.display = statView==='list' ? 'block':'none';
   document.getElementById('stat-cal').style.display  = statView==='cal'  ? 'block':'none';
   if(statView==='list') renderStatList(recs);
@@ -4313,7 +4439,7 @@ function renderStatList(recs){
   const known = new Set(DB.courses.map(c=>c.id));
   const keys = [...DB.courses.map(c=>c.id), ...[...new Set(recs.filter(r=>!known.has(r.cid)).map(r=>'legacy:'+r.c))]];
   keys.forEach(key=>{
-    const rs = recs.filter(r=> known.has(key) ? r.cid===key : 'legacy:'+r.c===key);
+    const rs = recordsForStatKey(recs,key,known);
     if(rs.length===0) return;
     const c = courseById(key) || {em:'⭐', ci:5};
     const name = courseById(key) ? courseById(key).name : courseName(rs[0]);
@@ -4838,9 +4964,23 @@ function reportCourseOptions(){
   });
   return out;
 }
+/* 統計頁と報表で共通の絞り込み。現存課程は cid 一致、削除済み課程（'legacy:'+課名）は
+   「cid が現存課程ではない」紀錄だけを課名で拾う（同名で作り直した課程の紀錄を二重に数えない） */
+function recordsForStatKey(recs, key, known){
+  return recs.filter(r=> known.has(key) ? r.cid===key : (!known.has(r.cid) && 'legacy:'+r.c===key));
+}
+/* 堂數制の起算日を M/D で返す（統計頁と報表で共通） */
+function packSinceText(course){
+  const since=course&&course.plan&&course.plan.since;
+  return since ? Number(since.slice(5,7))+'/'+Number(since.slice(8,10)) : '';
+}
+/* 累計の内訳「（已購 A・已上 N・起算 M/D）」（統計頁と報表で共通） */
+function packTotalsText(pool, sinceText){
+  return '（已購 '+pool.bought+'・已上 '+pool.used+'・起算 '+sinceText+'）';
+}
 function reportRecords(key){
   const known=new Set(DB.courses.map(c=>c.id));
-  return DB.records.filter(r=> known.has(key) ? r.cid===key : 'legacy:'+r.c===key);
+  return recordsForStatKey(DB.records,key,known);
 }
 function reportText(){
   const course = document.getElementById('rep-course').value;
@@ -4883,8 +5023,8 @@ function reportText(){
   const range=months.length===1?sy+'年'+sm+'月':sy+'年'+sm+'月～'+ey+'年'+em+'月';
   // 堂数制の課程は末尾に累計の残数を足す（起算日以降の累計で、選択月とは独立）
   const packSt=selectedCourse&&selectedCourse.plan?packInfoFor(selectedCourse.id):null;
-  const sinceText=packSt?Number(selectedCourse.plan.since.slice(5,7))+'/'+Number(selectedCourse.plan.since.slice(8,10)):'';
-  const packLine=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]].show).map(pl=>'\n🎫 '+pl[1]+'剩餘 '+packSt[pl[0]].remaining+' 堂（已購 '+packSt[pl[0]].bought+'・已上 '+packSt[pl[0]].used+'・起算 '+sinceText+'）').join(''):'';
+  const sinceText=packSt?packSinceText(selectedCourse):'';
+  const packLine=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]].show).map(pl=>'\n🎫 '+pl[1]+'剩餘 '+packSt[pl[0]].remaining+' 堂'+packTotalsText(packSt[pl[0]],sinceText)).join(''):'';
   return '【'+courseTitle+'】'+range+' 上課紀錄\n\n'+sections.join('\n\n')+'\n─────\n期間合計：'+sum.join('／')+packLine;
 }
 function buildReport(){

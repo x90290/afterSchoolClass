@@ -5,7 +5,7 @@
         同步走 GitHub API(跨來源),下面的 fetch 處理一開頭就放行,絕不快取。
    改版時把 CACHE 的版號 +1,舊快取會自動清掉。 */
 const CACHE_PREFIX = 'yui-shell-';
-const CACHE = CACHE_PREFIX + 'v27';
+const CACHE = CACHE_PREFIX + 'v28';
 const CORE_SHELL = ['./', './index.html', './sync-core.js', './gh-store.js', './lock.js', './manifest.json'];
 const OPTIONAL_SHELL = ['./icon-192.png', './icon-512.png'];
 

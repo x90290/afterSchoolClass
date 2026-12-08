@@ -196,8 +196,14 @@ textarea{font-weight:500;line-height:1.6;resize:vertical}
 }
 .view-toggle button.sel{border-color:var(--pink);background:var(--pink-soft);color:var(--ink)}
 .sum-line{font-size:12px;color:var(--ink-soft);text-align:center;margin:-4px 0 12px}
-.pack-total{font-size:13px;color:var(--ink-soft);margin:6px 0}
-.pack-total b{color:var(--ink);white-space:nowrap}
+/* 月の総覧タイル（上課天數・團體課・個人課・缺席） */
+.sum-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));gap:8px;margin:0 0 12px}
+.sum-tile{background:var(--card);border:2px solid #fff;border-radius:18px;box-shadow:var(--shadow);padding:10px 4px;text-align:center}
+.sum-tile .lb{display:block;font-size:11px;color:var(--ink-soft);font-weight:900}
+.sum-tile .num{display:block;font-size:24px;font-weight:900;color:var(--ink);line-height:1.3}
+.sum-tile .num small{font-size:12px;margin-left:2px}
+.sum-tile .sub{display:block;font-size:11px;color:var(--ink-soft)}
+.sum-tile.absent .num{color:var(--red)}
 #rec-status-row{margin-top:10px}
 .rec.rec-only{margin-top:8px}
 .stat-card{
@@ -212,6 +218,21 @@ textarea{font-weight:500;line-height:1.6;resize:vertical}
 .stat-head .nm{flex:1;font-weight:900;font-size:15px}
 .stat-head .tot{font-size:13px;font-weight:900;color:var(--c,var(--ink));text-align:right;line-height:1.5}
 .stat-head .arrow{color:var(--ink-soft);font-size:12px;transition:transform .2s}
+.stat-head .tot .lb{display:block;font-size:10px;color:var(--ink-soft)}
+.stat-head .tot.none{color:var(--ink-soft);font-weight:500}
+.stat-head.static{cursor:default}
+/* 課程カード内の堂數卡（残数は累計。色分けは .pack-badge と同じ：low 橙／out 赤） */
+.stat-pack{border-left:8px solid var(--c,#ccc);padding:0 16px 12px}
+.pk-line{background:var(--c-soft,#f6f6f6);border-radius:14px;padding:9px 12px}
+.pk-line+.pk-line{margin-top:6px}
+.pk-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px;font-weight:900}
+.pk-top .rem{font-size:15px;white-space:nowrap}
+.pk-top .rem.low{color:#d9622f}
+.pk-top .rem.out{color:var(--red)}
+.pk-bar{height:8px;border-radius:999px;background:#fff;overflow:hidden;margin:6px 0 5px}
+.pk-bar i{display:block;height:100%;border-radius:999px;background:var(--c,#ccc)}
+.pk-sub{font-size:11px;color:var(--ink-soft);line-height:1.5}
+.pk-sub .pk-since{display:inline-block}  /* 括弧書きは途中で折り返さず、まとめて次の行へ送る */
 .stat-card.open .arrow{transform:rotate(90deg)}
 .stat-detail{display:none;padding:4px 16px 12px;border-top:2px dashed var(--line)}
 .stat-card.open .stat-detail{display:block}
@@ -546,6 +567,19 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
           <div class="num"><span id="rec-count">1</span> <small>堂</small></div>
           <button onclick="stepCount(1)">＋</button>
         </div>
+        <div id="rec-g-time">
+          <div class="time-row">
+            <div>
+              <label class="fld">預約開始時間（選填）</label>
+              <input type="time" id="rec-g-start">
+            </div>
+            <div>
+              <label class="fld">預約結束時間（選填）</label>
+              <input type="time" id="rec-g-end">
+            </div>
+          </div>
+          <div class="dur-hint">時間只用在「預約到課表」，不填也可以預約。</div>
+        </div>
       </div>
 
       <div id="rec-private" style="display:none">
@@ -602,7 +636,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
     <button id="vt-list" class="sel" onclick="setView('list')">📋 清單</button>
     <button id="vt-cal" onclick="setView('cal')">🗓️ 日曆</button>
   </div>
-  <div class="sum-line" id="stat-sum"></div>
+  <div class="sum-tiles" id="stat-sum"></div>
   <div id="stat-list"></div>
   <div id="stat-cal" style="display:none">
     <div class="cal">
@@ -613,7 +647,6 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
       <div id="cal-detail-list"></div>
     </div>
   </div>
-  <div id="stat-pack"></div>
 </section>
 
 <!-- ===== 作業 ===== -->
@@ -768,7 +801,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
     <button class="big-btn" onclick="addCourse()">加入課表!</button>
     </div>
   </div>
-  <div class="app-version">版本 8.8.0</div>
+  <div class="app-version">版本 8.8.1</div>
 </section>
 
 </main>
@@ -4265,6 +4298,8 @@ function saveRecord(force){
   document.getElementById('rec-form').style.display='none';
   document.getElementById('rec-start').value='';
   document.getElementById('rec-end').value='';
+  document.getElementById('rec-g-start').value='';
+  document.getElementById('rec-g-end').value='';
   document.getElementById('rec-memo').value='';
   document.getElementById('rec-hw').checked=false;
   document.getElementById('rec-hw-txt').value='';
@@ -4298,6 +4333,9 @@ function syncRecDateMode(){
     saveBtn.textContent = mode==='past' ? '補登這堂課' : '記下來!';
   }
   if(extraBtn) extraBtn.style.display = mode==='past' ? 'none' : '';
+  // 團體課の予約時間欄は「預約到課表」が使える日付（今日・未來）のときだけ出す
+  const gTime=document.getElementById('rec-g-time');
+  if(gTime) gTime.style.display = mode==='past' ? 'none' : '';
   if(hint) hint.textContent = mode==='past' ? '過去的課會直接補登成紀錄，並顯示在課表上。'
     : (mode==='future' ? '未來的臨時加課請用「預約到課表」，當天再到課表記出席。'
                        : '今天已經上完的課按「記下來!」；之後才要上的課按「預約到課表」。');
@@ -4325,7 +4363,8 @@ function bookExtraFromForm(){
   if(!selectedCourse){ toast('選擇的課程已不存在'); return; }
   if(!selType){ toast('選一下是團體課還是個人課'); return; }
   const f={cid:selectedCourse.id,t:selType,d:document.getElementById('rec-date').value,m:document.getElementById('rec-memo').value};
-  if(selType==='g') f.n=count;
+  // 團體課の時間は選填（空なら時間なしの予約。検証は validateExtraInput に任せる）
+  if(selType==='g'){ f.n=count; f.s=document.getElementById('rec-g-start').value; f.e=document.getElementById('rec-g-end').value; }
   else{ f.s=document.getElementById('rec-start').value; f.e=document.getElementById('rec-end').value; }
   // 過去日は予約ではなく補登（ボタンは隠しているが、関数側でも案内する）
   if(f.d && f.d<todayStr()){ toast('過去的課請按「補登這堂課」'); return; }
@@ -4335,6 +4374,8 @@ function bookExtraFromForm(){
   document.getElementById('rec-form').style.display='none';
   document.getElementById('rec-start').value='';
   document.getElementById('rec-end').value='';
+  document.getElementById('rec-g-start').value='';
+  document.getElementById('rec-g-end').value='';
   document.getElementById('rec-memo').value='';
   renderChips(); refreshAll();
 }
@@ -4403,57 +4444,72 @@ function renderStats(){
   const recs = monthRecords(statY,statM);
   const sumEl = document.getElementById('stat-sum');
   if(recs.length===0){
-    sumEl.textContent = '';
+    sumEl.innerHTML = '';
   }else{
     const attended=recs.filter(r=>(r.st||'attended')==='attended');
     const days = new Set(attended.map(r=>r.d)).size;
     const absent=recs.length-attended.length;
-    // 単位は下のカードと同じ（團體＝堂数の合計、個人＝時間の合計、缺席＝回数）
+    // 単位は下のカードと同じ（團體＝堂数の合計、個人＝回数と時間の合計、缺席＝回数）
     const g = attended.filter(r=>r.t==='g').reduce((s,r)=>s+(r.n||0),0);
-    const p = attended.filter(r=>r.t==='p').reduce((s,r)=>s+hoursOf(r),0);
-    const parts = [];
-    if(g>0) parts.push('團體 '+g+' 堂');
-    if(p>0) parts.push('個人 '+fmtH(p)+' 小時');
-    sumEl.textContent = '這個月一共上課 '+days+' 天'+(parts.length?'：'+parts.join('・'):'')+(absent?'（缺席 '+absent+' 次）':'')+' 🌟';
-  }
-  // 堂数制の課程は累計（起算日以降）の使用・残数を月別の一覧の下に出す。選択月とは独立なので見出しで明示する
-  const packEl = document.getElementById('stat-pack');
-  if(packEl){
-    const lines = DB.courses.map(c=>({c,st:packInfoFor(c.id)})).filter(x=>x.st).map(x=>
-      [['g','團體'],['p','個人']].filter(pl=>x.st[pl[0]].show).map(pl=>
-        '<div class="pack-total"><b>'+esc(x.c.name)+'・'+pl[1]+'</b>　剩 '+x.st[pl[0]].remaining+' 堂'+esc(packTotalsText(x.st[pl[0]],packSinceText(x.c)))+'</div>').join('')).join('');
-    packEl.innerHTML = lines ? '<div class="card"><h2>🎫 堂數方案（累計，不隨月份切換）</h2>'+lines+'</div>' : '';
+    const pRecs = attended.filter(r=>r.t==='p');
+    const p = pRecs.reduce((s,r)=>s+hoursOf(r),0);
+    sumEl.innerHTML = statTileHtml('上課天數',days,'天')+statTileHtml('團體課',g,'堂')+
+      statTileHtml('個人課',pRecs.length,'次',pRecs.length?'共 '+fmtH(p)+' 小時':'')+
+      (absent?statTileHtml('缺席',absent,'次','','absent'):'');
   }
   document.getElementById('stat-list').style.display = statView==='list' ? 'block':'none';
   document.getElementById('stat-cal').style.display  = statView==='cal'  ? 'block':'none';
   if(statView==='list') renderStatList(recs);
   else renderStatCal(recs);
 }
+/* 月の総覧タイル 1 枚（見出し・大きい数字＋単位・補足）。引数はすべて画面側で組んだ固定文言と数値 */
+function statTileHtml(label,num,unit,sub,cls){
+  return '<div class="sum-tile'+(cls?' '+cls:'')+'"><span class="lb">'+label+'</span><span class="num">'+num+'<small>'+unit+'</small></span>'+(sub?'<span class="sub">'+sub+'</span>':'')+'</div>';
+}
+/* 課程カードに入れる堂數卡（プールごとに 1 行）。残数は選択月と無関係な累計なので「到今天為止」と明示し、
+   「買了 − 已上 ＝ 剩」の式で読めるようにする。色分けは packBadgeHtml と同じ（残数<=low 橙／<=0 赤）。堂数制でなければ空 */
+function statPackHtml(course){
+  const st=packInfoFor(course.id);
+  if(!st) return '';
+  const since=packSinceText(course);
+  const lines=PACK_POOLS.filter(pl=>st[pl[0]]&&st[pl[0]].show).map(pl=>{
+    const ps=st[pl[0]], rem=ps.remaining;
+    const cls=rem<=0?'out':(rem<=ps.low?'low':'');
+    const remText=rem>0?'還剩 '+rem+' 堂':(rem===0?'已用完':'超用 '+(-rem)+' 堂');
+    const pct=ps.bought>0?Math.max(0,Math.min(100,Math.round(rem/ps.bought*100))):0;
+    return '<div class="pk-line" data-pool="'+pl[0]+'"><div class="pk-top"><span>🎫 '+pl[1]+'課堂數卡</span><span class="rem'+(cls?' '+cls:'')+'">'+remText+'</span></div>'+
+      '<div class="pk-bar"><i style="width:'+pct+'%"></i></div>'+
+      '<div class="pk-sub">買了 '+ps.bought+' 堂 − 已上 '+ps.used+' 堂 ＝ '+(rem>=0?'剩 '+rem:'超用 '+(-rem))+' 堂'+
+      '<span class="pk-since">'+(since?'（從 '+esc(since)+' 開始算，到今天為止）':'（到今天為止）')+'</span></div></div>';
+  }).join('');
+  return lines?'<div class="stat-pack">'+lines+'</div>':'';
+}
+/* 課程ごとのカード。その月に紀錄がある課程を先に、紀錄は無いが堂數卡を持つ課程（残数だけ見せる）を後ろに並べる */
 function renderStatList(recs){
   const box = document.getElementById('stat-list');
-  if(recs.length===0){
-    box.innerHTML = '<div class="card"><div class="empty"><span class="face">🌙</span>這個月還沒有紀錄</div></div>';
-    return;
-  }
-  box.innerHTML = '';
+  box.innerHTML = recs.length===0 ? '<div class="card"><div class="empty"><span class="face">🌙</span>這個月還沒有紀錄</div></div>' : '';
   const known = new Set(DB.courses.map(c=>c.id));
   const keys = [...DB.courses.map(c=>c.id), ...[...new Set(recs.filter(r=>!known.has(r.cid)).map(r=>'legacy:'+r.c))]];
+  const idle = [];
   keys.forEach(key=>{
     const rs = recordsForStatKey(recs,key,known);
-    if(rs.length===0) return;
-    const c = courseById(key) || {em:'⭐', ci:5};
-    const name = courseById(key) ? courseById(key).name : courseName(rs[0]);
+    const course = courseById(key);
+    const packHtml = course ? statPackHtml(course) : '';
+    if(rs.length===0 && !packHtml) return;
+    const c = course || {em:'⭐', ci:5};
+    const name = course ? course.name : courseName(rs[0]);
     const attended=rs.filter(r=>(r.st||'attended')==='attended');
     const absent=rs.length-attended.length;
     const g = attended.filter(r=>r.t==='g').reduce((s,r)=>s+(r.n||0),0);
-    const p = attended.filter(r=>r.t==='p').reduce((s,r)=>s+hoursOf(r),0);
+    const pRecs = attended.filter(r=>r.t==='p');
+    const p = pRecs.reduce((s,r)=>s+hoursOf(r),0);
     const [col,soft] = colorOf(c);
     const card = document.createElement('div');
     card.className = 'stat-card';
     card.style.setProperty('--c',col); card.style.setProperty('--c-soft',soft);
     let tot = [];
     if(g>0) tot.push('團體 '+g+' 堂');
-    if(p>0) tot.push('個人 '+fmtH(p)+' 小時');
+    if(pRecs.length>0) tot.push('個人 '+pRecs.length+' 次（'+fmtH(p)+' 小時）');
     if(absent>0) tot.push('缺席 '+absent+' 次');
     const sorted = rs.slice().sort((a,b)=>a.d.localeCompare(b.d)||(a.s||'').localeCompare(b.s||''));
     const detail = sorted.map(r=>{
@@ -4466,21 +4522,26 @@ function renderStatList(recs){
           '<button class="d-edit" data-rid="'+esc(r.id)+'" title="編輯">✎</button></div>'+
           (r.m ? '<div class="d-memo">📝 '+esc(r.m)+'</div>' : '')+'</div>';
       }).join('');
+    // 紀錄が無い課程は開閉できない見出し（static）にして、堂數卡だけ見せる
     card.innerHTML =
-      '<div class="stat-head"><span class="em">'+esc(c.em)+'</span>'+
+      '<div class="stat-head'+(rs.length?'':' static')+'"><span class="em">'+esc(c.em)+'</span>'+
       '<span class="nm">'+esc(name)+'</span>'+
-      '<span class="tot">'+tot.join('<br>')+'</span>'+
-      '<span class="arrow">▶</span></div>'+
-      '<div class="stat-detail">'+detail+'</div>';
-    card.querySelector('.stat-head').onclick = ()=>card.classList.toggle('open');
-    card.querySelectorAll('.d-edit').forEach(b=>{
-      b.onclick = ev=>{
-        ev.stopPropagation();
-        openRecEdit(b.dataset.rid);
-      };
-    });
-    box.appendChild(card);
+      (rs.length ? '<span class="tot"><span class="lb">這個月</span>'+tot.join('<br>')+'</span><span class="arrow">▶</span>'
+                 : '<span class="tot none">這個月沒上課</span>')+'</div>'+
+      packHtml+
+      (rs.length ? '<div class="stat-detail">'+detail+'</div>' : '');
+    if(rs.length){
+      card.querySelector('.stat-head').onclick = ()=>card.classList.toggle('open');
+      card.querySelectorAll('.d-edit').forEach(b=>{
+        b.onclick = ev=>{
+          ev.stopPropagation();
+          openRecEdit(b.dataset.rid);
+        };
+      });
+      box.appendChild(card);
+    }else idle.push(card);
   });
+  idle.forEach(card=>box.appendChild(card));
 }
 function renderStatCal(recs){
   const grid = document.getElementById('cal-grid');
@@ -4974,7 +5035,7 @@ function packSinceText(course){
   const since=course&&course.plan&&course.plan.since;
   return since ? Number(since.slice(5,7))+'/'+Number(since.slice(8,10)) : '';
 }
-/* 累計の内訳「（已購 A・已上 N・起算 M/D）」（統計頁と報表で共通） */
+/* 累計の内訳「（已購 A・已上 N・起算 M/D）」（報表の文面用。統計頁は statPackHtml の式表示を使う） */
 function packTotalsText(pool, sinceText){
   return '（已購 '+pool.bought+'・已上 '+pool.used+'・起算 '+sinceText+'）';
 }

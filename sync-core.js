@@ -112,6 +112,9 @@
 
   const MAX_ADJ = 200;
   const MAX_ADJ_IDX = 2400;
+  const MAX_LIMS = 200;
+  // 額度単位のキー：以期統計は 't<idx>'、以月統計は 't<idx>:YYYY-MM'（unitKeyAt／buildUnits と同じ形）
+  const LIM_KEY_RE = /^t(0|[1-9]\d{0,3})(:\d{4}-\d{2})?$/;
   const YM_RE = /^(\d{4})-(\d{2})$/;
 
   /** 西暦 y-m-d（m は 1〜12）→ 日序数。proleptic グレゴリオ暦（Hinnant の days_from_civil） */
@@ -271,10 +274,22 @@
     return n < MIN_DAY || n > MAX_DAY ? null : n;
   }
 
-  /** 内部 ctx を plan と offs から作る。off＝停課週起日の Set（週数制のみ）、starts＝算出済みの起日列（只向前に伸びる）、end＝これ以降の起日が範囲外 */
+  /** plan.lims（額度単位ごとの手動上限 [{k, n}]）を Map(k → n) にする。形の崩れた項目は無視（厳密な検証は validateTermPlan） */
+  function limMapOf(plan) {
+    const map = new Map();
+    const lims = plan && plan.lims;
+    if (!Array.isArray(lims)) return map;
+    lims.forEach(item => {
+      if (item && typeof item === 'object' && typeof item.k === 'string' && Number.isInteger(item.n) && item.n >= 0 && item.n <= 99) map.set(item.k, item.n);
+    });
+    return map;
+  }
+
+  /** 内部 ctx を plan と offs から作る。off＝停課週起日の Set（週数制のみ）、starts＝算出済みの起日列（只向前に伸びる）、end＝これ以降の起日が範囲外、
+   *  lims＝額度単位ごとの手動上限（キー → 上限） */
   function termCtxOf(plan, offsSource) {
     const off = plan.by === 'weeks' ? offWeekStarts({ offs: offsSource }, plan.wd) : new Set();
-    return { plan, wd: plan.wd, off, starts: [], end: false };
+    return { plan, wd: plan.wd, off, starts: [], end: false, lims: limMapOf(plan) };
   }
 
   /** 内部 ctx。非 term 課程は null */
@@ -372,13 +387,23 @@
     return out;
   }
 
+  /** 手動上限（plan.lims）があれば unit の limit を差し替え、manual:true と auto（自動算出の上限）を付ける。無ければそのまま返す */
+  function withManualLimit(ctx, unit) {
+    if (!ctx.lims.has(unit.key)) return unit;
+    unit.auto = unit.limit;
+    unit.limit = ctx.lims.get(unit.key);
+    unit.manual = true;
+    return unit;
+  }
+
   /** 区間 [s, u]（日序数）の額度単位。quota:'term' は期全体で 1 つ、'month' は「週月 ∩ 期」の非空区間ごと。
-   *  weeks は期の有効週数（停課週を除く）。上限＝limit＋max(0, 週数−基準週数)（基準＝週数制は plan.weeks／週月制は 4×months／month 段は 4） */
+   *  weeks は期の有効週数（停課週を除く）。上限＝limit＋max(0, 週数−基準週数)（基準＝週数制は plan.weeks／週月制は 4×months／month 段は 4）。
+   *  plan.lims に同じキーの手動上限があればそれを優先する（withManualLimit） */
   function buildUnits(ctx, idx, s, u, weeks) {
     const plan = ctx.plan;
     if (plan.quota !== 'month') {
       const base = plan.by === 'weeks' ? plan.weeks : 4 * plan.months;
-      return [{ key: 't' + idx, kind: 'term', ym: null, since: dateOf(s), until: dateOf(u), weeks, limit: plan.limit + Math.max(0, weeks - base) }];
+      return [withManualLimit(ctx, { key: 't' + idx, kind: 'term', ym: null, since: dateOf(s), until: dateOf(u), weeks, limit: plan.limit + Math.max(0, weeks - base) })];
     }
     const units = [];
     const last = weekMonthOf(u, plan.wd);
@@ -387,7 +412,7 @@
       const ue = Math.min(u, weekStartOfYm(ym + 1, plan.wd) - 1);
       if (us > ue) continue;
       const w = countWd(us, ue, plan.wd) - offWeekDaysIn(ctx, us, ue).length;
-      units.push({ key: 't' + idx + ':' + ymString(ym), kind: 'month', ym: ymString(ym), since: dateOf(us), until: dateOf(ue), weeks: w, limit: plan.limit + Math.max(0, w - 4) });
+      units.push(withManualLimit(ctx, { key: 't' + idx + ':' + ymString(ym), kind: 'month', ym: ymString(ym), since: dateOf(us), until: dateOf(ue), weeks: w, limit: plan.limit + Math.max(0, w - 4) }));
     }
     return units;
   }
@@ -495,7 +520,8 @@
   }
 
   /** date が属する額度単位の使用状況 {term, unit, limit, used, pending, remaining, over}。
-   *  非 term／首期より前は null。origin が属する単位で数え、records を渡すと結算済みの鎖は used／pending に数えない。
+   *  上限は目安で、超えても調課は止めない（over＝超用数。自動で缺席にする結算は廃止済み）。
+   *  非 term／首期より前は null。origin が属する単位で数え、records を渡すと結算済みの鎖（旧版の quota 紀錄つき）は used／pending に数えない。
    *  origin が首期より前の鎖はどの単位にも属さない（管理外・D11） */
   function termStatus(course, moves, date, records) {
     const ctx = termCtx(course);
@@ -511,38 +537,6 @@
       if (ch.tail.to) used++; else pending++;
     });
     return { term, unit, limit: unit.limit, used, pending, remaining: Math.max(0, unit.limit - used), over: Math.max(0, used - unit.limit) };
-  }
-
-  /** 枠を使い切った額度単位の未定チェーン（tail）を欠席化対象として列挙。純関数・冪等。項目 {moveId, cid, termIdx, unit, used, limit} */
-  function planSettlement(courses, moves, records) {
-    const out = [];
-    const settled = settledTails(records);
-    (courses || []).forEach(course => {
-      // 課程ごとに ctx を 1 つだけ作り、全チェーンの判定で共有する
-      const ctx = termCtx(course);
-      if (!ctx) return;
-      const byKey = new Map();
-      moveChains(moves, course.id).forEach(ch => {
-        if (!ch.origin) return;
-        const n = dayNum(ch.origin);
-        const key = unitKeyAt(ctx, n);
-        if (key === null) return; // 首期より前は管理外
-        if (settled.has('m:' + ch.tail.id)) return; // 結算済みの鎖は used にも pend にも数えない
-        if (!byKey.has(key)) byKey.set(key, { n, used: 0, pend: [] });
-        const g = byKey.get(key);
-        if (ch.tail.to) g.used++; else g.pend.push(ch.tail);
-      });
-      const found = [];
-      byKey.forEach(g => {
-        if (!g.pend.length) return;
-        const cur = ctxUnitAt(ctx, g.n);
-        if (!cur || g.used < cur.unit.limit) return;
-        g.pend.forEach(tail => found.push({ moveId: tail.id, cid: course.id, termIdx: cur.term.idx, unit: cur.unit, used: g.used, limit: cur.unit.limit }));
-      });
-      found.sort((a, b) => a.termIdx - b.termIdx || a.unit.since.localeCompare(b.unit.since));
-      found.forEach(item => out.push(item));
-    });
-    return out;
   }
 
   /** 設定変更の前後で所属額度単位（key）または上限が変わるチェーン（tail の move id 単位）。
@@ -611,6 +605,20 @@
       if (!adjOk) add('.adj 格式錯誤');
       // 週数制：adj.since も wd に揃っていること
       else if (isWeeks && wdOk && plan.adj.some(item => wdOf(dayNum(item.since)) !== plan.wd)) add('.adj 起日必須對齊週起日');
+    }
+    // lims：額度単位ごとの手動上限（省略可）。形だけを検証する。統計方式や期界の変更で該当単位が無くなったキーは
+    // 参照されないだけなので拒否しない（旧版の端末が quota だけ書き換えても同期不能にならないようにする）
+    if (plan.lims !== undefined) {
+      let limsOk = Array.isArray(plan.lims) && plan.lims.length <= MAX_LIMS;
+      if (limsOk) {
+        let prevKey = null;
+        plan.lims.forEach(item => {
+          if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.k !== 'string' || !LIM_KEY_RE.test(item.k) ||
+              !Number.isInteger(item.n) || item.n < 0 || item.n > 99 || (prevKey !== null && item.k <= prevKey)) limsOk = false;
+          else prevKey = item.k;
+        });
+      }
+      if (!limsOk) add('.lims 格式錯誤');
     }
     if (plan.since !== undefined) add('.since 不應存在');
     if (plan.low !== undefined) add('.low 不應存在');
@@ -701,6 +709,56 @@
     return withSnapped(r, weeks && n - 1 !== u ? dateOf(n - 1) : null);
   }
 
+  /** 額度単位キー（'t<idx>' / 't<idx>:YYYY-MM'）に対応する unit を返す。該当する期・単位が無ければ null */
+  function unitByKey(ctx, key) {
+    const m = typeof key === 'string' ? LIM_KEY_RE.exec(key) : null;
+    if (!m) return null;
+    const term = ctxTermByIdx(ctx, Number(m[1]));
+    return term ? (term.units.find(x => x.key === key) || null) : null;
+  }
+
+  /** 額度単位 key の上限を n に手動設定した新 plan。n が null／自動算出の上限と同じなら手動設定を外す。失敗は {error}。
+   *  key は現在の統計方式・期界で実在する単位でなければならない */
+  function setUnitLimit(course, key, n) {
+    const plan = course && course.plan;
+    if (!isTermPlan(plan)) return { error: 'term プランではありません' };
+    if (n !== null && (!Number.isInteger(n) || n < 0 || n > 99)) return { error: '上限が範囲外です' };
+    const rest = (Array.isArray(plan.lims) ? plan.lims : []).filter(item => item && item.k !== key);
+    const bare = Object.assign({}, plan, { lims: rest });
+    const unit = unitByKey(termCtxOf(bare, course.offs), key);
+    if (!unit) return { error: '額度単位が存在しません' };
+    const lims = rest.slice();
+    if (n !== null && n !== unit.limit) lims.push({ k: key, n });
+    lims.sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    if (lims.length > MAX_LIMS) return { error: '手動の上限が上限（200）を超えます' };
+    const next = Object.assign({}, plan);
+    if (lims.length) next.lims = lims; else delete next.lims;
+    const errors = validateTermPlan(next, 'plan', course);
+    return errors.length ? { error: errors[0], errors } : next;
+  }
+
+  /** 実在しない単位（統計方式・期界の変更で消えたもの）や自動算出と同じ値の手動上限を取り除いた新 plan。term でなければそのまま返す */
+  function pruneTermLims(course) {
+    const plan = course && course.plan;
+    if (!isTermPlan(plan) || plan.lims === undefined) return plan;
+    const list = Array.isArray(plan.lims) ? plan.lims : [];
+    const bare = Object.assign({}, plan);
+    delete bare.lims;
+    const ctx = termCtxOf(bare, course.offs);
+    const seen = new Set();
+    const kept = [];
+    list.forEach(item => {
+      if (!item || typeof item !== 'object' || seen.has(item.k)) return;
+      const unit = unitByKey(ctx, item.k);
+      if (!unit || !Number.isInteger(item.n) || item.n < 0 || item.n > 99 || item.n === unit.limit) return;
+      seen.add(item.k);
+      kept.push({ k: item.k, n: item.n });
+    });
+    kept.sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+    if (kept.length) bare.lims = kept.slice(0, MAX_LIMS);
+    return bare;
+  }
+
   /** 第 fromIdx 期以降の手動期界を自動に戻す。{plan, cleared}。残した上書きが矛盾する場合は全消去して cleared:'all'。失敗は {error} */
   function resetTermAdj(course, fromIdx) {
     const plan = course && course.plan;
@@ -742,10 +800,34 @@
     return errors.length ? { error: errors[0], errors } : withSnapped(next, snapped);
   }
 
-  /** 1 件の出席記録が引くコマ数。欠席 0／団体は n（無ければ 1）／個人は 1 */
-  function packDeduction(record) {
+  /** 紀錄の上課時間（分）。s／e が無い・不正・逆転なら 0 */
+  function recordMinutes(record) {
+    if (!record || !validTimeRange(record.s, record.e)) return 0;
+    return (Number(record.e.slice(0, 2)) * 60 + Number(record.e.slice(3))) - (Number(record.s.slice(0, 2)) * 60 + Number(record.s.slice(3)));
+  }
+
+  /** コマ数制の個人課を時間で数える課程か（plan.ptime===true。買った数＝時間、出席は実際の上課時間を引く） */
+  function packTimed(course, pool) {
+    const plan = course && course.plan;
+    return !!(plan && plan.kind === 'pack' && plan.ptime === true && pool === 'p');
+  }
+
+  /** 購入数 n（時間）を分に直す。時間制プールの残数は分の整数で計算して小数誤差を避ける */
+  function hoursToMinutes(n) { return Math.round(Number(n) * 60); }
+
+  /** 購入数として有効か。堂数は 1〜999 の整数、時間（timed）は 0 より大きく 999 以下で小数 2 桁まで（例 11.5） */
+  function validBuyAmount(n, timed) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n > 999) return false;
+    if (!timed) return Number.isInteger(n) && n >= 1;
+    return n > 0 && Math.abs(n * 100 - Math.round(n * 100)) < 1e-6 && hoursToMinutes(n) >= 1;
+  }
+
+  /** 1 件の出席記録が引く数。欠席 0／団体は n（無ければ 1）／個人は 1。
+   *  course を渡し、その課程が個人課を時間で数える設定（packTimed）なら、個人課は上課時間（時間単位の小数）を引く */
+  function packDeduction(record, course) {
     if (!record || record.st === 'absent') return 0;
-    return record.t === 'g' ? (record.n || 1) : 1;
+    if (record.t === 'g') return record.n || 1;
+    return packTimed(course, 'p') ? recordMinutes(record) / 60 : 1;
   }
 
   /** 課程型態に対する既定の購入種別（個人のみ→'p'、それ以外→'g'） */
@@ -755,28 +837,33 @@
 
   /** コマ数制の残数（団体 g／個人 p の分離プール）。非 pack は null。
    *  購入は取消済みを除き日付を問わず全部計上（先に買って後日から通う運用のため）。出席だけ plan.since 以降を扣堂する。
-   *  → {g:{bought, used, remaining, low, lastBuy, show}, p:{…}}。show は表示要否 */
+   *  → {g:{bought, used, remaining, low, lastBuy, show, unit}, p:{…}}。show は表示要否。
+   *  時間制（plan.ptime の個人プール）だけ unit:'h' が付き、分の整数で数えた boughtMin／usedMin／remainingMin を併せて返す
+   *  （bought／used／remaining はその時間換算＝分÷60。low は時間単位で比べる） */
   function packStatus(course, records) {
     const plan = course && course.plan;
     if (!plan || plan.kind !== 'pack') return null;
     const fallbackType = buyTypeFor(course);
     const out = {};
     ['g', 'p'].forEach(pool => {
+      const timed = packTimed(course, pool);
       const buys = (course.buys || []).filter(b => b && !b.cancelled && (b.t || fallbackType) === pool);
-      let bought = 0;
+      let bought = 0;   // timed は分、それ以外は堂数
       let lastBuy = null;
       buys.forEach(b => {
-        bought += b.n;
+        bought += timed ? hoursToMinutes(b.n) : b.n;
         if (!lastBuy || b.d > lastBuy.d || (b.d === lastBuy.d && (b.u || 0) > (lastBuy.u || 0))) lastBuy = b;
       });
       let used = 0;
       (records || []).forEach(r => {
-        if (r && r.cid === course.id && r.t === pool && r.d >= plan.since && (r.st || 'attended') === 'attended') used += packDeduction(r);
+        if (r && r.cid === course.id && r.t === pool && r.d >= plan.since && (r.st || 'attended') === 'attended') used += timed ? recordMinutes(r) : packDeduction(r);
       });
       const remaining = bought - used;
       const low = plan.low && typeof plan.low === 'object' ? plan.low[pool] : plan.low;
       const show = (typeof course.types === 'string' && course.types.includes(pool)) || buys.length > 0 || used > 0 || remaining !== 0;
-      out[pool] = { bought, used, remaining, low, lastBuy, show };
+      out[pool] = timed
+        ? { bought: bought / 60, used: used / 60, remaining: remaining / 60, low, lastBuy, show, unit: 'h', boughtMin: bought, usedMin: used, remainingMin: remaining }
+        : { bought, used, remaining, low, lastBuy, show };
     });
     return out;
   }
@@ -885,6 +972,8 @@
           else ['g', 'p'].forEach(pool => {
             if (!Number.isInteger(low[pool]) || low[pool] < 0 || low[pool] > 99) add(pp + '.low.' + pool + ' 格式錯誤');
           });
+          // ptime：個人課を時間で数える（省略可。持つなら true のみ）
+          if (plan.ptime !== undefined && plan.ptime !== true) add(pp + '.ptime 格式錯誤');
           ['months', 'limit', 'wd', 'from', 'quota', 'adj', 'starts'].forEach(key => {
             if (plan[key] !== undefined) add(pp + '.' + key + ' 不應存在');
           });
@@ -902,7 +991,9 @@
             else buyIds.add(buy.id);
             if (!validUpdatedAt(buy.u)) add(bp + '.u 格式錯誤');
             if (!validDate(buy.d)) add(bp + '.d 格式錯誤');
-            if (!Number.isInteger(buy.n) || buy.n < 1 || buy.n > 999) add(bp + '.n 格式錯誤');
+            // 個人プールの購入は時間（小数 2 桁まで）でも持てる。課程が時間制かどうかは問わない
+            // （時間制を切った直後や旧版の端末が plan だけ書き換えた場合でも、同期不能なデータにしない。整数の強制は画面側で行う）
+            if (!validBuyAmount(buy.n, buy.t === 'p')) add(bp + '.n 格式錯誤');
             if (!['g', 'p'].includes(buy.t)) add(bp + '.t 格式錯誤');
             if (buy.m !== undefined && (typeof buy.m !== 'string' || buy.m.length > 200)) add(bp + '.m 格式錯誤');
             if (buy.cancelled !== undefined && buy.cancelled !== true) add(bp + '.cancelled 格式錯誤');
@@ -1580,10 +1671,11 @@
     termAt,
     moveChains,
     termStatus,
-    planSettlement,
     settledTails,
     retermPreview,
     setTermStartAdj,
+    setUnitLimit,
+    pruneTermLims,
     setTermEndAdj,
     resetTermAdj,
     rebaseTermLength,
@@ -1591,6 +1683,10 @@
     offWeekStarts,
     validateTermPlan,
     packDeduction,
+    packTimed,
+    recordMinutes,
+    hoursToMinutes,
+    validBuyAmount,
     packStatus,
     buyTypeFor,
     validateData,

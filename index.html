@@ -433,6 +433,9 @@ textarea{font-weight:500;line-height:1.6;resize:vertical}
 .term-row.past input{background:#f3eff3}
 .term-row .term-units{margin-top:4px;padding-left:8px;border-left:3px solid var(--line)}
 .term-row .term-unit{font-size:11px;color:var(--ink-soft);padding:1px 0}
+.term-row input.term-lim{width:44px;padding:2px 4px;font-size:12px;text-align:center;border:1.5px solid var(--line);border-radius:8px;font-family:inherit;color:var(--ink);background:#fff}
+.term-row .term-lim-manual{color:var(--pink);font-weight:900}
+.term-row .term-lim-wrap{white-space:nowrap}  /* 「上限」と入力欄・手動表示を途中で折り返さない */
 
 .emoji-pick{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .emoji-pick button{
@@ -801,7 +804,7 @@ nav button.sel .ic{filter:none;transform:scale(1.15)}
     <button class="big-btn" onclick="addCourse()">加入課表!</button>
     </div>
   </div>
-  <div class="app-version">版本 8.8.1</div>
+  <div class="app-version">版本 8.10.0</div>
 </section>
 
 </main>
@@ -837,7 +840,7 @@ const LEGACY_PREFIX = KEY + '-legacy-';           // 旧版データの退避先
 const V3_ARCHIVE_PREFIX = KEY + '-v3-archive-';
 const CORRUPT_PREFIX = KEY + '-corrupt-';
 const DATA_V     = YuiSyncCore.DATA_V;
-const APP_V      = 4;  // アプリ版本（資料版本とは別）。リリースごとに上げる。遠端 store.json の minApp と比較される
+const APP_V      = 6;  // 6＝8.10.0：個人課の時間制（plan.ptime・小数の購入数）。5＝8.9.0：自動缺席の結算を廃止。どちらも旧版の端末が古い規則で書き戻さないよう minApp で止める。アプリ版本（資料版本とは別）。リリースごとに上げる。遠端 store.json の minApp と比較される
 const PREFIX_V3  = 'LESSON-BACKUP-v3:';
 const PREFIX_V4  = 'LESSON-BACKUP-v4:';
 const PREFIX_V5  = 'LESSON-BACKUP-v5:';
@@ -935,8 +938,6 @@ let _writerAllowed = true;
 // 未対応バージョンのデータ（_v が DATA_V より新しい／未知）を検出した阻擋状態。true の間は封存・消去・保存・同期・書き込みロック取得をすべて行わない
 let DB_BLOCKED = false;
 const BLOCKED_MSG = '資料版本較新,請更新 App 後重新整理';
-// 結算を載せる push を予約済みかの観測フラグ（送信判定には使わない。pushRemote は毎回 computeSettlement で再計算する。テスト・デバッグ用）
-let _settleWanted = false;
 function initWriterLock(){
   if(DB_BLOCKED) return;
   if(!navigator.locks || !navigator.locks.request) return;
@@ -949,7 +950,6 @@ function initWriterLock(){
     }
     _writerAllowed = true;
     if(_writerAllowed&&autoFillMissed()) rerenderActive();
-    if(!syncConfigured()) afterSyncHead();
     syncIdle();
     return new Promise(()=>{});
   }).catch(()=>{ setSync('🔒 無法取得編輯鎖,此分頁僅供查看'); });
@@ -1275,7 +1275,7 @@ function retryLater(){
   const epoch = _lockEpoch;
   _pushTimer = setTimeout(()=>{
     if(epoch!==_lockEpoch) return;
-    if(DB._dirty||_settleWanted) pushRemote(0); else pullRemote(false);
+    if(DB._dirty) pushRemote(0); else pullRemote(false);
   }, 30000);
 }
 /** 限流：retryMs が過ぎるまで一切送らず、過ぎたら一度だけ再試行する（連打・再帰しない） */
@@ -1294,7 +1294,7 @@ function armRateTimer(wait){
   _retryTimer = setTimeout(()=>{
     _retryTimer = null; _rateUntil = 0;
     if(epoch!==_lockEpoch||!_started||!_unlocked) return;
-    if(DB._dirty||_settleWanted) pushRemote(0); else pullRemote(false);
+    if(DB._dirty) pushRemote(0); else pullRemote(false);
   }, wait);
 }
 /** get／put の失敗結果（ok・missing・invalid・conflict 以外）の共通表示と再試行。where は 'pull'|'push' */
@@ -1362,7 +1362,6 @@ async function pullRemote(notify){
     if(notify && got.changed) toast('已同步其他裝置的資料 ☁️');
     if(DB._dirty) schedulePush();
     if(_writerAllowed&&autoFillMissed()) rerenderActive();
-    afterSyncHead();  // 同期が頭まで追いついた：期数制の額度結算（内部で _dirty などを自己判定）
     syncIdle();
   }catch(e){
     if(epoch===_lockEpoch) setSync('📴 離線中,資料保存在本機');
@@ -1391,10 +1390,7 @@ async function pushRemote(retry){
   setSync('⏳ 同步中…');
   let again = false;
   try{
-    // 結算は送信データにだけ載せ、put が成功してから本機へ反映する（conflict でも本機は汚れない）
-    const ops = canSettleNow() ? computeSettlement() : [];
     const outgoing = stripMeta(DB);
-    if(ops.length) applySettlementOps(ops, outgoing);
     const validationErrors = YuiSyncCore.validateData(outgoing);
     if(validationErrors.length){
       setSync('⚠️ 本機資料格式異常：'+describeValidationError(validationErrors[0]));
@@ -1418,7 +1414,6 @@ async function pushRemote(retry){
       }
       const g = await currentStore().get();
       if(epoch!==_lockEpoch) return;
-      // 結算は本機に未反映なので撤回不要。合併後のデータで再送時に ops を計算し直す
       const got = ingestRemote(g, 'push', true);  // 信封検査（新しい版の阻擋・不正データの停止）も pull と同じ
       if(!got) return;
       DB._dirty = true; persist();
@@ -1433,38 +1428,10 @@ async function pushRemote(retry){
       DB._sha = r.sha || null;
       DB._ts = envelope.ts;
       if(r.commitMs) syncClock(r.commitMs);  // commit の時刻は時計校正の備援
-      // 送信に載せた結算を本機へ反映する。put 中に前提（他の調課取消・limit 変更・休暇追加など）が変わっていたら
-      // 適用せず、遠端に書かれた move 墓碑と quota 紀錄を本機側の新しい u で覆す（次回送信で収束）
-      const fresh = ops.length ? computeSettlement() : [];
-      let settled = 0;
-      ops.forEach(op=>{
-        const v = DB.moves.find(x=>x.id===op.moveId);
-        const f = fresh.find(o=>o.moveId===op.moveId);
-        // 遠端の quota 紀錄を消し、同 id の本機紀錄（補登された auto／manual）は墓碑より新しくして残す。
-        // 本機の同 id が quota（通常は起こらない異常状態）なら進位させず、墓碑でそのまま消えるに任せる
-        const dropRecord = ()=>{
-          kill(op.record.id);
-          const local = DB.records.find(r=>r.id===op.record.id);
-          if(local && local.src!=='quota') local.u = now();
-        };
-        if(v && v.u===op.moveU && f){
-          // move は健在で結算対象のまま：送信した紀錄をそのまま適用（遠端と同じ u）。送信した缺席紀錄が不要になっていれば消し、
-          // 逆に送信時は不要だったが今は必要なら今の紀錄を入れる（次回送信で遠端に載る）
-          settled += applySettlementOps([Object.assign({}, op, {record: op.record&&f.record ? op.record : f.record})], DB);
-          if(op.record && !f.record) dropRecord();
-          return;
-        }
-        // 補償：move は健在だが結算の前提が崩れた → u を進めて 遠端の墓碑に勝たせる（取消・改期済みなら本機の墓碑／新 u がそのまま勝つ）
-        if(v && v.u===op.moveU) v.u = now();
-        if(op.record) dropRecord();
-      });
-      _settleWanted = false;
       DB._dirty = fingerprint(DB) !== outgoingFingerprint;
       persist();
       if(DB._dirty){ setSync('⏳ 有新變更等待上傳…'); schedulePush(); }
       else setSync('☁️ 已與雲端同步');
-      if(settled>0){ toast('已將 '+settled+' 筆額度用完的待排調課列為缺席'); rerenderActive(); }
-      afterSyncHead();  // put 成功で ops 適用済みなら computeSettlement は空になり、再送のループにならない
     }else if(r.kind==='missing'){
       markRemoteMissing();
     }else if(r.kind==='invalid'){
@@ -1501,14 +1468,12 @@ document.addEventListener('visibilitychange', ()=>{
   if(document.visibilityState==='visible'){
     if(DB_BLOCKED||!_started||!_unlocked) return;  // 阻擋中・未起動・上鎖中は何もしない（DB を動かさず、請求も出さない）
     if(_writerAllowed&&autoFillMissed()) rerenderActive();
-    if(!syncConfigured()) afterSyncHead();
     syncClockFromOrigin().then(()=>pullRemote(true));  // pull の前に時計を校正する（失敗しても同期は続ける）
   }
 });
 window.addEventListener('online', ()=>{
   if(!_started||!_unlocked) return;
   if(_writerAllowed&&autoFillMissed()) rerenderActive();
-  if(!syncConfigured()) afterSyncHead();
   pullRemote(true);
 });
 
@@ -1782,16 +1747,9 @@ function moveOccurrence(o, to, start, end, memo, record, undecided){
   if(!validMemo(memo)||!validMemo(occurrenceMemo(projected,memo))) return;
   // 停課日は調課の目的日にできない（額度処理より前に拒否する）
   if(!undecided&&courseOffOn(courseById(o.cid),to)){ toast(fmtDate(to)+' 為停課日，請改選其他日期'); return; }
-  // 期数制：この回の鎖を除いた枠で判定する（同じ鎖の再調課は二重に数えない）
-  const qctx=termQuotaCtx(o.cid,o.key,o.origin||o.d);
-  if(qctx){
-    const qst=qctx.st;
-    if(qst.remaining<=0&&!qctx.occupying){
-      if(record){ toast(termLimitMsg(qst)+'，不能再調課'); return; }
-      moveQuotaAbsent(o,qst); return;
-    }
-    if(!undecided&&qst.remaining===1&&qst.pending>0&&!confirm('這是'+termUnitLabel(qst)+'最後 1 次調課額度，另外 '+qst.pending+' 筆尚未排日期的調課會在下次同步後列為缺席，確定？')) return;
-  }
+  // 期数制：この回の鎖を除いた枠で判定する（同じ鎖の再調課は二重に数えない）。
+  // 額度を超えても止めず、確認のうえ超用として登録する（日付未定は枠を使わないので確認しない）
+  if(!undecided&&!confirmOverQuota(o.c,termQuotaCtx(o.cid,o.key,o.origin||o.d))) return;
   if(!addMove(o,target,start,end,memo)) return;
   if(record){ kill(record.id); DB.records=DB.records.filter(r=>r.id!==record.id); }
   save();
@@ -1825,19 +1783,8 @@ function updateMove(id, to, start, end, memo, undecided){
   if(!validMemo(memo)||!validMemo(occurrenceMemo(projected,memo))) return false;
   // 停課日への変更は拒否（目的日が変わらない備註だけの更新は通す。額度処理・紀錄削除より前）
   if(target&&target!==(v.to||'')&&courseOffOn(course,target)){ toast(fmtDate(target)+' 為停課日，請改選其他日期'); return false; }
-  // 期数制：この鎖を除いた枠で判定する。結算（転缺席）はここでは行わない
-  const qctx=termQuotaCtx(v.cid,v.occ,v.origin||v.from);
-  let releaseWarn=false;
-  if(qctx){
-    const qst=qctx.st;
-    if(target&&(!v.to||!qctx.occupying)){  // 待排→排日期、または結算済みの鎖の再調課（枠を使っていない）
-      if(!qctx.occupying&&qst.remaining<=0){ toast(termLimitMsg(qst)+'，不能再排日期'); return false; }
-      if(qst.remaining===1&&qst.pending>0&&!confirm('這是'+termUnitLabel(qst)+'最後 1 次調課額度，另外 '+qst.pending+' 筆尚未排日期的調課會在下次同步後列為缺席，確定？')) return false;
-    }else if(v.to&&!target){
-      // 解放後（この鎖が待排に戻った状態）でも枠が埋まっている場合だけ、結算で缺席になると知らせる
-      releaseWarn=qst.remaining<=0;
-    }
-  }
+  // 期数制：この鎖を除いた枠で判定する。待排→排日期（または旧版で結算済みの鎖の再調課）で額度を超えるなら、確認のうえ超用として通す
+  if(target&&!confirmOverQuota(course.name,termQuotaCtx(v.cid,v.occ,v.origin||v.from))) return false;
   if((v.to||'')!==target||v.s!==start||v.e!==end){
     const linked=DB.records.filter(r=>r.occ==='m:'+v.id);
     linked.forEach(r=>kill(r.id));
@@ -1848,7 +1795,7 @@ function updateMove(id, to, start, end, memo, undecided){
   if(memo) v.m=memo; else delete v.m;
   save();
   if(target && target<todayStr()) autoFillMissed();
-  closeModal(); toast(target ? '已調整到 '+fmtDate(target) : (releaseWarn?'已改為日期未定。改回待排後，'+termUnitLabel(qctx.st)+'額度已用完，這筆會在下次同步後列為缺席':'已改為日期未定')); refreshAll();
+  closeModal(); toast(target ? '已調整到 '+fmtDate(target) : '已改為日期未定'); refreshAll();
   return true;
 }
 /* 調課を取り消す。move と、その move に紐づく紀錄を削除すると、元の日付の授業が予定表に戻る */
@@ -2028,11 +1975,14 @@ function termQuotaText(st){
   if(u.kind==='month') return '原課所屬月份區段 '+termRangeText(u)+' 調課 '+st.used+'/'+st.limit+'，還剩 '+st.remaining+' 次'+(st.total?'・本期合計 '+st.total.used+'/'+st.total.limit:'');
   return '本期調課 '+st.used+'/'+st.limit+'，還剩 '+st.remaining+' 次（'+termRangeText(u)+'）';
 }
-/* 上限到達の短文（toast 用）。以期統計は従来どおり「本期調課已達上限（X/Y）」 */
-function termLimitMsg(st){
-  return st.unit&&st.unit.kind==='month'?'原課所屬月份區段（'+termRangeText(st.unit)+'）調課已達上限（'+st.used+'/'+st.limit+'）':'本期調課已達上限（'+st.used+'/'+st.limit+'）';
+/* 上限は目安で、超えても調課は止めない（自動で缺席にもしない）。超えた分は「超用」として赤字で知らせる */
+function termOverText(st){ return st&&st.over>0?'超用 '+st.over+' 次':''; }
+/* この調課で額度を超える（鎖がまだ枠を使っておらず、残りが 0）ときの確認。超えないなら true。取消されたら false */
+function confirmOverQuota(name, qctx){
+  if(!qctx||qctx.occupying||qctx.st.remaining>0) return true;
+  const qst=qctx.st;
+  return confirm('「'+name+'」'+termUnitLabel(qst)+(qst.unit.kind==='month'?'（'+termRangeText(qst.unit)+'）':'')+'調課額度已用完（'+qst.used+'/'+qst.limit+'），仍要調課嗎？\n確定後會記為超用，不會列為缺席。需要的話可到課程設定調整這一期的上限。');
 }
-function termOverText(st){ return st&&st.over>0?'超出上限 '+st.over+'（多裝置同時排定），請取消一筆或調高上限':''; }
 /* tail move が from 日に持っていた時間。親 move があればその s/e、なければ原時間 os/oe */
 function moveSlotAtFrom(v){
   if(String(v.occ).startsWith('m:')){
@@ -2041,88 +1991,41 @@ function moveSlotAtFrom(v){
   }
   return {s:v.os,e:v.oe};
 }
-/* st は planSettlement の項目（または termStatus の結果）。unit の種別で文言を分ける（送出時点の unit が備考の根拠・D10） */
-function quotaNoteText(st, extra){
-  const u=st.unit;
-  const head=u.kind==='month'?'原課所屬月份區段 '+termRangeText(u)+' '+st.used+'/'+st.limit:'本期 '+st.used+'/'+st.limit+'，'+termRangeText(u);
-  return '調課額度已用完（'+head+'），自動列為缺席'+(extra?'\n'+extra:'');
-}
-/* tail move から額度用完の缺席紀錄を作る（src:'quota'） */
-function quotaAbsentRecord(v, note){
-  const name=(courseById(v.cid)||{name:v.c}).name;
-  if(String(v.occ).startsWith('adhoc:')){
-    // 手動紀錄由来の調課は cancelMove の復元と同じ形（元紀錄の id を再利用・occ なし）
-    const r={id:v.occ.slice(6),u:now(),cid:v.cid,c:name,d:v.from,t:v.t,st:'absent',src:'quota'};
-    if(v.t==='g'){ r.n=v.n||1; if(v.os&&v.oe){ r.s=v.os; r.e=v.oe; } } else { r.s=v.os; r.e=v.oe; }
-    const clipped=clipMemo(note);
-    if(clipped) r.m=clipped;
-    return r;
-  }
-  const slot=moveSlotAtFrom(v);
-  return occurrenceRecord({key:v.occ,d:v.from,cid:v.cid,c:name,t:v.t,n:v.n,s:slot.s,e:slot.e,origin:v.origin,originS:v.os,originE:v.oe},'absent','quota',note);
-}
-/* 結算の純計算。DB は変えない。枠が尽きた期の待排 tail ごとに {moveId, moveU, record|null, tomb:{id,u}} を返す。
-   record は新規の quota 缺席紀錄（休暇中・既存紀錄ありなら null＝move を消すだけ） */
-function computeSettlement(){
-  const plan=YuiSyncCore.planSettlement(DB.courses,DB.moves,DB.records);
-  const ops=[];
-  plan.forEach(item=>{
-    const v=DB.moves.find(x=>x.id===item.moveId);
-    if(!v) return;
-    const course=courseById(v.cid);
-    const skip=courseOnLeave(course,v.from,v.t)||courseOffOn(course,v.from)||recordForOccurrence(v.occ);
-    const record=skip?null:quotaAbsentRecord(v,quotaNoteText(item,v.m||''));
-    ops.push({moveId:v.id,moveU:v.u,record,tomb:{id:v.id,u:now()}});
-  });
-  return ops;
-}
-/* 結算 ops を任意の db に適用する。move が残っていて u が一致するときだけ削除＋墓碑、紀錄は同 id が無いときだけ追加（冪等）。適用した件数を返す */
-function applySettlementOps(ops, db){
-  let n=0;
-  (ops||[]).forEach(op=>{
-    const v=db.moves.find(x=>x.id===op.moveId);
-    if(!v||v.u!==op.moveU) return;
-    db.moves=db.moves.filter(x=>x.id!==op.moveId);
-    db.tomb.push({id:op.tomb.id,u:op.tomb.u});
-    if(op.record&&!db.records.some(x=>x.id===op.record.id)) db.records.push(JSON.parse(JSON.stringify(op.record)));
-    n++;
-  });
-  return n;
-}
-/* 枠が尽きて結算待ちの tail move id の集合（画面の赤字表示用） */
-function quotaFlags(){
-  return new Set(YuiSyncCore.planSettlement(DB.courses,DB.moves,DB.records).map(x=>x.moveId));
-}
 /* 同期設定があるか（lock 記録の有無。UI 層が _syncEnabled を設定する。上鎖中も true）。無ければ単機運用で _dirty の条件は使わない */
 function syncConfigured(){ return _syncEnabled; }
-/* いま結算してよいか（書き込み可のタブで、編集 modal が開いていない） */
-function canSettleNow(){ return _writerAllowed&&!modalOpen(); }
-/* 結算の入口。同期設定なし：その場で適用。同期あり：POST に載せるよう push を予約する（本機は 200 まで変えない）。処理件数を返す */
-function afterSyncHead(){
-  if(DB_BLOCKED||!canSettleNow()) return 0;
-  if(!syncConfigured()){
-    const n=applySettlementOps(computeSettlement(),DB);
-    if(n>0){
-      save();
-      toast('已將 '+n+' 筆額度用完的待排調課列為缺席');
-      refreshAll();
-    }
-    return n;
-  }
-  if(computeSettlement().length){ _settleWanted=true; schedulePush(); }
-  return 0;
-}
-/* 枠が尽きた回の調課を、確認済みとして直接缺席にする（紀錄が無い場合のみ） */
-function moveQuotaAbsent(o, st){
-  const r=occurrenceRecord(o,'absent','quota',quotaNoteText(st,''));
-  DB.records=DB.records.filter(x=>x.id!==r.id); DB.records.push(r);
-  save(); closeModal(); toast(termUnitLabel(st)+'調課額度已用完，這堂課已列為缺席'); refreshAll();
-}
 /* ===== コマ数制（購入台帳・残数表示）。残数は常に packStatus による導出値で、保存しない ===== */
 const PACK_POOLS=[['g','團體'],['p','個人']];
 function packInfoFor(cid){
   const c=courseById(cid);
   return c?YuiSyncCore.packStatus(c,DB.records):null;
+}
+/* ===== 時間制（plan.ptime）：個人課の購入数を「小時」、出席の扣除を実際の上課時間で数える。分の整数で計算し、表示だけ「X 小時 Y 分」にする ===== */
+/* 分 → 「2 小時 35 分」「3 小時」「35 分」（0 は「0 小時」。負は絶対値） */
+function fmtHM(min){
+  min=Math.abs(Math.round(Number(min)||0));
+  const h=Math.floor(min/60), m=min%60;
+  return h&&m?h+' 小時 '+m+' 分':(m?m+' 分':h+' 小時');
+}
+/* packStatus のプール ps が時間制か */
+function packHours(ps){ return !!(ps&&ps.unit==='h'); }
+/* プールの数量（'remaining'｜'bought'｜'used'）を単位つきの文字にする。時間制は「X 小時 Y 分」、それ以外は「N 堂」。負は絶対値 */
+function packAmt(ps, key){
+  return packHours(ps)?fmtHM(ps[key+'Min']):Math.abs(ps[key])+' 堂';
+}
+/* 残数の一言「剩 N 堂」「剩 2 小時 35 分」。負（使い過ぎ）は「超用 N」にする（packAmt は絶対値を返すので符号をここで言い分ける） */
+function packRemText(ps){ return (ps.remaining<0?'超用 ':'剩 ')+packAmt(ps,'remaining'); }
+/* 内訳「已購 A・已上 B」。堂数プールは従来どおり数字だけ、時間制は「X 小時 Y 分」 */
+function packTotalsInner(ps){
+  return packHours(ps)?'已購 '+packAmt(ps,'bought')+'・已上 '+packAmt(ps,'used'):'已購 '+ps.bought+'・已上 '+ps.used;
+}
+/* 課程 c の種類 t の購入が時間単位か（c.plan.ptime かつ個人） */
+function packBuyTimed(c, t){ return YuiSyncCore.packTimed(c,t); }
+/* 購入数（時間制は小時、それ以外は堂）の表示。「11.5 小時」「10 堂」 */
+function packBuyAmt(n, timed){ return timed?(Math.round(Number(n)*100)/100)+' 小時':n+' 堂'; }
+/* 購入数の検証文言。問題なければ ''。label は文頭に付ける語（'加購' 等。省略可） */
+function packBuyAmountError(n, timed, label){
+  if(YuiSyncCore.validBuyAmount(n,timed)) return '';
+  return (label||'')+(timed?'時數要在 999 小時以內，最多 2 位小數（例如 11.5）':'堂數要是 1～999 的整數');
 }
 /* 残数バッジ（プールごとに 1 つ）。残数>low 緑／<=low 橙／<=0 赤（0＝使い切り、負＝超過）。show が false のプールは出さない。
    onlyType を渡すとそのプールだけ（この回の種類）。size==='big' で大きい表示 */
@@ -2131,7 +2034,7 @@ function packBadgeHtml(st, size, onlyType){
   return [['g','團體'],['p','個人']].filter(pl=>(!onlyType||pl[0]===onlyType)&&st[pl[0]]&&st[pl[0]].show).map(pl=>{
     const ps=st[pl[0]], rem=ps.remaining;
     const cls=rem<=0?'out':(rem<=ps.low?'low':'');
-    const text=rem>0?'剩 '+rem+' 堂':(rem===0?'已用完':'超用 '+(-rem)+' 堂');
+    const text=rem>0?'剩 '+packAmt(ps,'remaining'):(rem===0?'已用完':'超用 '+packAmt(ps,'remaining'));
     return '<span class="pack-badge'+(cls?' '+cls:'')+(size==='big'?' big':'')+'" data-pool="'+pl[0]+'">🎫 '+pl[1]+' '+text+'</span>';
   }).join('');
 }
@@ -2141,9 +2044,9 @@ function packNote(cid, type){
   const st=packInfoFor(cid);
   if(!st) return '';
   return [['g','團體'],['p','個人']].filter(pl=>(!type||pl[0]===type)&&st[pl[0]]&&st[pl[0]].show).map(pl=>{
-    const rem=st[pl[0]].remaining;
-    if(rem>0) return '・🎫 '+pl[1]+'剩 '+rem+' 堂';
-    return '・🎫 '+pl[1]+(rem===0?'堂數已用完':'已超用 '+(-rem)+' 堂')+'，記得加堂';
+    const ps=st[pl[0]], rem=ps.remaining, hrs=packHours(ps);
+    if(rem>0) return '・🎫 '+pl[1]+'剩 '+packAmt(ps,'remaining');
+    return '・🎫 '+pl[1]+(rem===0?(hrs?'時數已用完':'堂數已用完'):'已超用 '+packAmt(ps,'remaining'))+(hrs?'，記得加購':'，記得加堂');
   }).join('');
 }
 /* 記録ページ最上部の常駐バー。堂数制の課程が無ければ隠す */
@@ -2165,14 +2068,15 @@ function addPackBuy(cid, d, n, memo, t){
   if(t===undefined||t===null||t==='') t=YuiSyncCore.buyTypeFor(c);
   if((t!=='g'&&t!=='p')||!String(c.types).includes(t)){ toast('購買類型不在這門課的類型內'); return false; }
   n=Number(n);
-  if(!Number.isInteger(n)||n<1||n>999){ toast('堂數要是 1～999 的整數'); return false; }
+  const amtErr=packBuyAmountError(n,packBuyTimed(c,t));
+  if(amtErr){ toast(amtErr); return false; }
   if(!YuiSyncCore.validDate(d)){ toast('請選擇購買日期'); return false; }
   memo=String(memo||'').trim();
   if(memo.length>200){ toast('備註最多 200 字'); return false; }
   if((c.buys||[]).filter(b=>b&&!b.cancelled).length>=500){ toast('購買紀錄已達 500 筆上限，請先取消不需要的紀錄'); return false; }
   // 帳本の総数（取消済みを含む）は検証上限 2000 を超えられない。超えると全体の同期が拒否されるので書く前に止める
   if((c.buys||[]).length+1>2000){ toast('購買紀錄已達上限，無法再新增'); return false; }
-  if(d>todayStr()&&!confirm('未來日期也會立即計入剩餘堂數。確定？')) return false;
+  if(d>todayStr()&&!confirm('未來日期也會立即計入剩餘'+(packBuyTimed(c,t)?'時數':'堂數')+'。確定？')) return false;
   const buy={id:uid('b'),u:now(),d,n,t};
   if(memo) buy.m=memo;
   if(!Array.isArray(c.buys)) c.buys=[];
@@ -2190,13 +2094,17 @@ function pickPackBuyType(cid, t){
   holder.value=t;
   document.querySelectorAll('[data-pbt]').forEach(b=>b.classList.toggle('sel',b.dataset.pbt===t));
   const nEl=document.getElementById('pb-n');
-  if(nEl) nEl.value=st[t].lastBuy?st[t].lastBuy.n:10;
+  if(nEl){ nEl.value=st[t].lastBuy?st[t].lastBuy.n:10; nEl.step=packBuyTimed(c,t)?'0.5':'1'; }
+  const lab=document.getElementById('pb-n-label');
+  if(lab) lab.textContent=packBuyLabel(c,t);
   const info=document.getElementById('pb-info');
   if(info) info.textContent=packBuyInfoText(st,t);
 }
+/* 加購欄の見出し（時間制の個人課は小時で入力する） */
+function packBuyLabel(c, t){ return packBuyTimed(c,t)?'加購時數（小時，可填 11.5）':'加購堂數'; }
 function packBuyInfoText(st, t){
   const ps=st[t];
-  return '目前'+(t==='g'?'團體':'個人')+'剩 '+ps.remaining+' 堂（已購 '+ps.bought+'・已上 '+ps.used+'）';
+  return '目前'+(t==='g'?'團體':'個人')+'剩 '+(packHours(ps)?(ps.remaining<0?'−':'')+packAmt(ps,'remaining'):ps.remaining+' 堂')+'（'+packTotalsInner(ps)+'）';
 }
 /* 加購ダイアログ（剩餘條・課程列表から開く。課程編集の中では内嵌の加購列を使う）。gp の課程は種類を選ぶ（既定：團體） */
 function openPackBuy(cid){
@@ -2212,7 +2120,7 @@ function openPackBuy(cid){
       '<button type="button" class="type-btn'+(pl[0]===t?' sel':'')+'" data-pbt="'+pl[0]+'" data-cid="'+esc(cid)+'" onclick="pickPackBuyType(this.dataset.cid,this.dataset.pbt)">'+pl[1]+'</button>').join('')+'</div>':'')+
     '<input type="hidden" id="pb-t" value="'+t+'">'+
     '<p class="hint" id="pb-info" style="margin-top:6px">'+esc(packBuyInfoText(st,t))+'</p>'+
-    '<label class="fld">加購堂數</label><input type="number" id="pb-n" min="1" max="999" value="'+esc(defN)+'">'+
+    '<label class="fld" id="pb-n-label">'+packBuyLabel(c,t)+'</label><input type="number" id="pb-n" min="0" max="999" step="'+(packBuyTimed(c,t)?'0.5':'1')+'" inputmode="decimal" value="'+esc(defN)+'">'+
     '<label class="fld">購買日期</label><input type="date" id="pb-d" value="'+esc(todayStr())+'">'+
     '<label class="fld">備註（選填）</label><input type="text" id="pb-m" maxlength="200">'+
     '<div class="modal-btns"><button class="cancel" onclick="closeModal()">取消</button>'+
@@ -2227,7 +2135,8 @@ function addPackBuyFromModal(cid){
   const st=packInfoFor(cid);
   closeModal();
   const pool=st[t]||st[YuiSyncCore.buyTypeFor(courseById(cid))];
-  toast('已加 '+Number(n)+' 堂，目前'+((t||YuiSyncCore.buyTypeFor(courseById(cid)))==='p'?'個人':'團體')+'剩 '+pool.remaining+' 堂');
+  const bt=t||YuiSyncCore.buyTypeFor(courseById(cid));
+  toast('已加 '+packBuyAmt(Number(n),packBuyTimed(courseById(cid),bt))+'，目前'+(bt==='p'?'個人':'團體')+packRemText(pool));
   refreshAll();
 }
 function autoFillMissed(){
@@ -2255,7 +2164,6 @@ function scheduleMidnightCheck(){
     // 未起動・上鎖中は DB を動かさない（計時は途切れさせず、次の日に備えて張り直す）
     if(_started&&_unlocked){
       if(_writerAllowed&&autoFillMissed()) rerenderActive();
-      if(!syncConfigured()) afterSyncHead();
     }
     scheduleMidnightCheck();
   },Math.max(1000,next.getTime()-current.getTime()));
@@ -2281,15 +2189,13 @@ function toggleMoveUndecided(prefix){
   if(box&&input) input.disabled=box.checked;
 }
 function openOccurrenceMove(o, record, presetMemo){
+  // 旧版が自動で付けた「調課額度已用完…自動列為缺席」の備註は、調課の備註に持ち越さない
+  if(record&&record.src==='quota') presetMemo=String(presetMemo||'').split('\n').filter(l=>!/^調課額度已用完（.*），自動列為缺席$/.test(l)).join('\n');
+  // 額度が尽きていても調課フォームは開く（超用の確認は保存時の moveOccurrence で 1 回だけ行う）
   const qctx=termQuotaCtx(o.cid,o.key,o.origin||o.d);
-  if(qctx&&qctx.st.remaining<=0&&!qctx.occupying){
-    const qst=qctx.st;
-    if(record){ toast(termLimitMsg(qst)+'，不能再調課'); return; }
-    if(!confirm('「'+o.c+'」'+termUnitLabel(qst)+'調課額度已用完（'+qst.used+'/'+qst.limit+'），這堂課會直接列為缺席，確定？')) return;
-    moveQuotaAbsent(o,qst); return;
-  }
+  const full=!!(qctx&&qctx.st.remaining<=0&&!qctx.occupying);
   const qinfo=termInfoFor(o.cid,o.origin||o.d);
-  const qhint=qinfo?'　'+esc(termQuotaText(qinfo))+(qinfo.over>0?'　'+esc(termOverText(qinfo)):''):'';
+  const qhint=qinfo?'　'+esc(termQuotaText(qinfo))+(qinfo.over>0?'　'+esc(termOverText(qinfo)):'')+(full?'　<b style="color:var(--red)">額度已用完，這次調課會記為超用</b>':''):'';
   openModal(moveFormHtml({
     title:'🔄 調整上課日期',
     hint:'原訂 '+esc(fmtDate(o.d))+'，原日期不會留下上課紀錄。'+qhint,
@@ -2422,10 +2328,10 @@ function renderScheduleDays(box, items, recOnly, today, dayHead){
   });
 }
 /* 場次の無い紀錄を「最近的紀錄」と同じ行（createRecRow）で追記する。
-   結算標記（src==='quota'）の紀錄は調課額度の計算に使うため、ここからは編集させない */
+   旧版が付けた額度用完の缺席（src==='quota'）も編集できる（状態を変えると manual になり、額度は数え直される） */
 function appendRecordOnlyRows(box, recs){
   recs.forEach(r=>{
-    const row=createRecRow(r,{edit:r.src!=='quota', time:true});
+    const row=createRecRow(r,{edit:true, time:true});
     row.classList.add('rec-only');
     box.appendChild(row);
   });
@@ -2451,7 +2357,7 @@ function renderOccurrenceCards(box, items, today, opts){
     const typeTag='<span class="tag '+o.t+'">'+(o.t==='g'?'團體':'個人')+'</span>'+packBadgeHtml(packInfoFor(o.cid),'',o.t);
     const isExtra=String(o.key).startsWith('x:');
     const qinfo=isExtra?null:termInfoFor(o.cid,o.origin||o.d);  // 臨時加課は調課額度の対象外
-    const qline=qinfo?'<span class="schedule-note">🔄 '+esc(termQuotaText(qinfo))+(qinfo.remaining<=0?' <b style="color:var(--red)">已用完，再調課會列為缺席</b>':'')+(qinfo.over>0?' <b style="color:var(--red)">'+esc(termOverText(qinfo))+'</b>':'')+'</span>':'';
+    const qline=qinfo?'<span class="schedule-note">🔄 '+esc(termQuotaText(qinfo))+(qinfo.remaining<=0&&qinfo.over<=0?' <b style="color:var(--red)">已用完，再調課會記為超用</b>':'')+(qinfo.over>0?' <b style="color:var(--red)">'+esc(termOverText(qinfo))+'</b>':'')+'</span>':'';
     div.innerHTML='<div class="top"><span class="em">'+esc(c.em)+'</span><span class="name">'+esc(o.c)+'</span>'+typeTag+'<span class="when">'+esc(o.s&&o.e?o.s+'–'+o.e:(o.n||1)+' 堂')+'</span></div>'+
       (isExtra?'<span class="schedule-note">📌 臨時加課</span>':'')+
       (!isExtra&&o.origin!==o.d?'<span class="schedule-note">🔄 原為 '+esc(fmtDate(o.origin))+' 的課</span>':'')+qline+
@@ -2561,12 +2467,10 @@ function renderMoveList(box, items){
   const today=todayStr();
   if(!items.length){ box.innerHTML='<div class="empty"><span class="face">🍀</span>目前沒有待處理的調課<br><span style="font-size:12px">日期未定與今天以後的調課會列在這裡</span></div>'; return; }
   box.innerHTML='<p class="hint" style="margin-top:6px">日期未定與今天以後的調課，可在此設定新日期或取消調課。</p>';
-  const flags=quotaFlags();
   items.forEach(v=>{
     const c=courseById(v.cid);
     const qinfo=termInfoFor(v.cid,v.origin||v.from);
-    const qNote=(qinfo?'<br><span class="schedule-note">🔄 '+esc(termQuotaText(qinfo))+'</span>'+(qinfo.over>0?'<br><span class="undecided">⚠️ '+esc(termOverText(qinfo))+'</span>':''):'')+
-      (flags.has(v.id)?'<br><span class="undecided">額度已用完・同步後將列為缺席</span>':'');
+    const qNote=(qinfo?'<br><span class="schedule-note">🔄 '+esc(termQuotaText(qinfo))+'</span>'+(qinfo.over>0?'<br><span class="undecided">⚠️ '+esc(termOverText(qinfo))+'</span>':''):'');
     const onOff=!!v.to&&courseOffOn(c,v.to);  // 目的日が停課日なら別文言で警告
     const onLeave=!!v.to&&courseOnLeave(c,v.to,v.t);  // 目的日が休假中なら週表示にも補登にも出ないので注意書き
     const holName=v.to&&courseHolidayOff(c,v.to)?jpHolidays(Number(v.to.slice(0,4)))[v.to]:'';  // 祝日休講の課程を祝日へ調課した場合は知らせる（調課自体は有効）
@@ -2684,8 +2588,6 @@ function closeModal(){
   editingRecId = editingHwId = editingCourseId = null;
   // 編輯期間擋掉的同步,關掉視窗後補做
   if(_pullPending){ const n = _pullPending; _pullPending = 0; pullRemote(n===2); }
-  // modal 中に見送った結算を、閉じたあとに再判定する
-  if(_writerAllowed&&typeof computeSettlement==='function'&&computeSettlement().length) afterSyncHead();
 }
 function courseOptions(selectedId){
   return DB.courses.map(course=>
@@ -3325,25 +3227,25 @@ function saveCourseEdit(){
     if(oldKind!=='none'&&planDraft.kind!==oldKind&&!confirm('會移除原方案設定（各期設定／起算日），購買紀錄與歷史出席、調課紀錄都保留。確定？')) return;
     if(planDraft.kind==='pack'&&oldKind!=='pack'){
       const counted=DB.records.filter(r=>r.cid===c.id&&r.d>=planDraft.since&&(r.st||'attended')==='attended');
-      const deduct=counted.reduce((sum,r)=>sum+YuiSyncCore.packDeduction(r),0);
+      // 個人課を時間で数える設定なら、個人の分は上課時間で示す（合計は単位が混ざるので出さない）
+      const ptimeOn=cand.plan&&cand.plan.ptime===true;
       const parts=[['g','團體'],['p','個人']].map(pl=>{
         const rs=counted.filter(r=>r.t===pl[0]);
-        return rs.length?pl[1]+' '+rs.length+' 筆（'+rs.reduce((sum,r)=>sum+YuiSyncCore.packDeduction(r),0)+' 堂）':'';
+        if(!rs.length) return '';
+        if(ptimeOn&&pl[0]==='p') return pl[1]+' '+rs.length+' 筆（'+fmtHM(rs.reduce((sum,r)=>sum+YuiSyncCore.recordMinutes(r),0))+'）';
+        return pl[1]+' '+rs.length+' 筆（'+rs.reduce((sum,r)=>sum+YuiSyncCore.packDeduction(r),0)+' 堂）';
       }).filter(Boolean);
-      if(counted.length>0&&!confirm('將計入 '+counted.length+' 筆既有出席（共 '+deduct+' 堂）：'+parts.join('、')+'。確定？')) return;
+      const deduct=counted.reduce((sum,r)=>sum+YuiSyncCore.packDeduction(r),0);
+      if(counted.length>0&&!confirm('將計入 '+counted.length+' 筆既有出席'+(ptimeOn?'':'（共 '+deduct+' 堂）')+'：'+parts.join('、')+'。確定？')) return;
     }
   }
-  // 期数制：候補課程で、新たに欠席化される待排調課と、期の所属が変わる調課を数える（データは一切変えない）
+  // 期数制：候補課程で、期の所属や上限が変わる調課を数える（データは一切変えない）
   if(cand.plan&&cand.plan.kind==='term'){
-    const myMoves=DB.moves.filter(m=>m.cid===c.id);
-    const already=new Set(YuiSyncCore.planSettlement([c],myMoves,DB.records).map(x=>x.moveId));
-    const N=YuiSyncCore.planSettlement([cand],myMoves,DB.records).filter(x=>!already.has(x.moveId)).length;
     // 所属 unit（期／月份区段）が変わる調課と、同じ unit のまま上限だけ変わる調課を分けて数える
     const changes=YuiSyncCore.retermPreview(c,cand,DB.moves);
     const R=changes.filter(x=>!(x.from&&x.to&&x.from.key===x.to.key)).length;
     const L=changes.length-R;
     const items=[];
-    if(N>0) items.push(N+' 筆待排調課在下次同步後列為缺席');
     if(R>0) items.push(R+' 筆調課改歸別期（別期或別月份區段）');
     if(L>0) items.push(L+' 筆調課所屬額度的上限改變');
     if(items.length&&!confirm('這個設定會讓 '+items.join('；另有 ')+'，確定？')) return;
@@ -3391,6 +3293,7 @@ function planEditorHtml(prefix, course, today){
   const start=isTerm?(termStart0===null?'':YuiSyncCore.dateOf(termStart0)):(course?(course.short&&course.since?course.since:today):'');
   const types=planTypesFor(prefix,course);
   const since=isPack?plan.since:today;
+  const ptime=isPack&&plan.ptime===true;  // 個人課を時間で数える（買った数＝小時、出席は実際の上課時間を引く）
   const lowOf=t=>isPack&&plan.low&&typeof plan.low==='object'?plan.low[t]:(isPack?plan.low:3);  // コマ数制の low は {g,p}（保存値は types に無いプールでも保持する）
   const dis=t=>types.includes(t)?'':' disabled';
   const kinds=[['none','無'],['term','期數制'],['pack','堂數制']];
@@ -3403,7 +3306,7 @@ function planEditorHtml(prefix, course, today){
     '<label class="fld">＋加一筆購買</label>'+
     '<div class="plan-line">'+
       '<div id="'+prefix+'-buy-type-row" style="display:'+(types==='gp'?'block':'none')+'"><select id="'+prefix+'-buy-type-sel" onchange="planPickBuyType(\''+prefix+'\',this.value)">'+[['g','團體'],['p','個人']].map(pl=>'<option value="'+pl[0]+'"'+(pl[0]===buyT?' selected':'')+'>'+pl[1]+'</option>').join('')+'</select></div>'+
-      '<input type="number" id="'+prefix+'-buy-n" class="plan-num" min="1" max="999" placeholder="堂數"><span>堂</span>'+
+      '<input type="number" id="'+prefix+'-buy-n" class="plan-num" min="0" max="999" step="'+(ptime&&buyT==='p'?'0.5':'1')+'" inputmode="decimal" placeholder="'+(ptime&&buyT==='p'?'時數':'堂數')+'"><span id="'+prefix+'-buy-unit">'+(ptime&&buyT==='p'?'小時':'堂')+'</span>'+
       '<input type="date" id="'+prefix+'-buy-d" value="'+esc(today)+'">'+
     '</div>'+
     '<input type="hidden" id="'+prefix+'-buy-t" value="'+buyT+'">'+
@@ -3446,7 +3349,9 @@ function planEditorHtml(prefix, course, today){
       '<strong>堂數</strong>'+
       '<div class="plan-line"><span>從</span><input type="date" id="'+prefix+'-plan-since" value="'+esc(since)+'"><span>起的出席才扣堂</span></div>'+
       '<p class="hint" style="margin-top:2px">這天之前的出席不扣堂；購買不看這個日期，先買後上也會全部計入</p>'+
-      '<div class="plan-lows">'+[['g','團體'],['p','個人']].map(pl=>'<div class="plan-line" id="'+prefix+'-plan-low-wrap-'+pl[0]+'" style="display:'+(types.includes(pl[0])?'flex':'none')+'"><span>剩</span><input type="number" id="'+prefix+'-plan-low-'+pl[0]+'" class="plan-num" min="0" max="99" value="'+esc(lowOf(pl[0]))+'"'+dis(pl[0])+'><span>堂以下時提醒（'+pl[1]+'）</span></div>').join('')+'</div>'+
+      '<div class="plan-lows">'+[['g','團體'],['p','個人']].map(pl=>'<div class="plan-line" id="'+prefix+'-plan-low-wrap-'+pl[0]+'" style="display:'+(types.includes(pl[0])?'flex':'none')+'"><span>剩</span><input type="number" id="'+prefix+'-plan-low-'+pl[0]+'" class="plan-num" min="0" max="99" value="'+esc(lowOf(pl[0]))+'"'+dis(pl[0])+'><span id="'+prefix+'-plan-low-unit-'+pl[0]+'">'+(pl[0]==='p'&&ptime?'小時':'堂')+'以下時提醒（'+pl[1]+'）</span></div>').join('')+'</div>'+
+      '<label id="'+prefix+'-plan-ptime-wrap" style="display:'+(types.includes('p')?'flex':'none')+';align-items:center;gap:6px;margin-top:8px"><input type="checkbox" id="'+prefix+'-plan-ptime"'+(ptime?' checked':'')+' onchange="planPtimeChanged(\''+prefix+'\')">個人課用時間計算</label>'+
+      '<p class="hint" id="'+prefix+'-plan-ptime-hint" style="margin-top:2px;display:'+(types.includes('p')?'block':'none')+'">打勾後，個人課買的數字當作小時（可以填 11.5），每次出席依實際上課時間扣；團體課仍然算堂數</p>'+
       '<div class="plan-ledger" id="'+prefix+'-plan-ledger">'+((isPack&&course)?planLedgerHtml(course):'')+'</div>'+
       buyAdd+
     '</div>'+
@@ -3517,7 +3422,7 @@ function secPlanText(draft, packSt){
     const len=draft.by==='weeks'?'每 '+draft.weeks+' 週':'每 '+draft.months+' 個月';
     return len+'一期・'+(draft.quota==='month'?'每月 ':'每期 ')+draft.limit+' 次';
   }
-  const pools=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]]&&packSt[pl[0]].show).map(pl=>pl[1]+'剩 '+packSt[pl[0]].remaining+' 堂'):[];
+  const pools=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]]&&packSt[pl[0]].show).map(pl=>pl[1]+packRemText(packSt[pl[0]])):[];
   return pools.length?pools.join('・'):'堂數制・尚無購買紀錄';
 }
 /* 草稿を DB に触れず適用した候補課程（堂數制のみ。applyPlanDraft と同じ順序：取消→編集→plan→購買追加）。堂數制でなければ null。course が null なら新規課程扱い */
@@ -3536,6 +3441,7 @@ function packDraftCourse(course, draft){
   });
   const low=draft.low||{};
   c.plan={kind:'pack',since:draft.since,low:{g:low.g,p:low.p}};
+  if(draft.ptime) c.plan.ptime=true;
   (draft.buyDrafts||[]).forEach((b,i)=>{ c.buys.push({id:'__draft'+i,u:0,d:b.d,n:b.n,t:b.t}); });
   return c;
 }
@@ -3607,7 +3513,13 @@ function termEditList(course, today){
   for(let i=first;i<=last;i++){ const t=YuiSyncCore.termByIdx(course,i); if(!t) break; list.push(t); }
   return list;
 }
-/* 表の中身。起訖は input（過去期は readonly）、「W 週・上限 L」。以月統計は期の下に unit 行（唯讀）を展開 */
+/* 額度単位（以期統計＝期、以月統計＝月份區段）の上限入力欄。空にすると自動算出へ戻る。手動設定中は「手動」と自動値を添える。
+   過去期でも直せる（上限は目安で、変えても紀錄や調課は動かない） */
+function termLimInputHtml(prefix, u){
+  return '<span class="term-lim-wrap">上限 <input type="number" class="term-lim" inputmode="numeric" min="0" max="99" id="'+prefix+'-term-lim-'+esc(u.key)+'" value="'+u.limit+'" data-prev="'+u.limit+'" data-key="'+esc(u.key)+'" onchange="termLimChanged(\''+prefix+'\',this.dataset.key)">'+
+    (u.manual?' <small class="term-lim-manual">手動（自動 '+u.auto+'）</small>':'')+'</span>';
+}
+/* 表の中身。起訖は input（過去期は readonly）、「W 週・上限 [入力]」。以月統計は期の下に unit 行を展開し、上限は unit ごとに入力する */
 function termTableInner(prefix, course, today){
   const list=termEditList(course,today);
   const moves=(typeof DB!=='undefined'&&DB.moves)||[];
@@ -3620,26 +3532,27 @@ function termTableInner(prefix, course, today){
     const ro=past?' readonly':'';
     const units=plan.quota==='month'?'<div class="term-units">'+t.units.map(u=>{
       const us=YuiSyncCore.termStatus(course,moves,u.since,records);
-      return '<div class="term-unit">'+esc(u.ym)+'　'+esc(termRangeText(u))+'　'+termWeeksText(u,t.offWeeks)+'・上限 '+u.limit+'・已用 '+(us?us.used:0)+'</div>';
+      return '<div class="term-unit">'+esc(u.ym)+'　'+esc(termRangeText(u))+'　'+termWeeksText(u,t.offWeeks)+'・'+termLimInputHtml(prefix,u)+'・已用 '+(us?us.used:0)+'</div>';
     }).join('')+'</div>':'';
     return '<div class="term-row'+(past?' past':'')+'" data-term-idx="'+t.idx+'">'+
-      '<div class="term-head"><span>第 '+(t.idx+1)+' 期'+(manual?' <small>手動</small>':'')+(past?' <small>（已結束，唯讀）</small>':'')+'</span><small>'+termWeeksText(t)+'・上限 '+t.limit+'・調課 '+tot.used+'/'+tot.limit+'</small></div>'+
+      '<div class="term-head"><span>第 '+(t.idx+1)+' 期'+(manual?' <small>手動</small>':'')+(past?' <small>（已結束，唯讀）</small>':'')+'</span><small>'+termWeeksText(t)+'・'+(plan.quota==='month'?'上限 '+t.limit:termLimInputHtml(prefix,t.units[0]))+'・調課 '+tot.used+'/'+tot.limit+'</small></div>'+
       '<div class="term-dates"><input type="date" id="'+prefix+'-term-s-'+t.idx+'" value="'+esc(t.since)+'" data-prev="'+esc(t.since)+'"'+ro+' onchange="termRowChanged(\''+prefix+'\','+t.idx+',\'s\')">'+
       '<span>～</span><input type="date" id="'+prefix+'-term-e-'+t.idx+'" value="'+esc(t.until)+'" data-prev="'+esc(t.until)+'"'+ro+' onchange="termRowChanged(\''+prefix+'\','+t.idx+',\'e\')"></div>'+units+'</div>';
   }).join('');
 }
-/* 進階區の標題。手動調整の期（adj）があれば件数を添える */
+/* 進階區の標題。手動調整の期界（adj）と手動の上限（lims）の合計件数を添える（標題は 1 行に収まる長さにする） */
 function termAdvTitle(plan){
   const n=plan&&Array.isArray(plan.adj)?plan.adj.length:0;
-  return '調整各期起訖（進階）'+(n>0?'（已手動調整 '+n+' 期）':'');
+  const m=plan&&Array.isArray(plan.lims)?plan.lims.length:0;
+  return '各期起訖／上限（進階）'+(n+m>0?'（手動 '+(n+m)+' 處）':'');
 }
 /* 各期起訖表（進階・既定は収合）。hidden の草稿 plan と表・リセット・注意書きを区塊の中に持つ */
 function termEditHtml(prefix, course, today){
-  const body='<label class="fld" style="margin-top:6px">各期起訖（過去期唯讀；改迄日會連動下一期起日）</label>'+
+  const body='<label class="fld" style="margin-top:6px">各期起訖（過去期唯讀；改迄日會連動下一期起日）・調課上限（可逐期修改，清空＝回到自動）</label>'+
     '<div class="term-table" id="'+prefix+'-term-table">'+termTableInner(prefix,course,today)+'</div>'+
     '<input type="hidden" id="'+prefix+'-term-plan" value="'+esc(JSON.stringify(course.plan))+'">'+
-    '<button type="button" class="mini" style="margin-top:6px" onclick="resetTermRows(\''+prefix+'\')">🔁 重設為自動</button>'+
-    '<p class="hint" style="margin-top:4px">只有按「儲存」才會寫入；改期界可能讓部分調課改歸別期。</p>';
+    '<button type="button" class="mini" style="margin-top:6px" onclick="resetTermRows(\''+prefix+'\')">🔁 起訖重設為自動</button>'+
+    '<p class="hint" style="margin-top:4px">只有按「儲存」才會寫入；改期界可能讓部分調課改歸別期。上限只是提醒用，超過也能調課（會顯示超用）。</p>';
   return secHtml(prefix,'adv',termAdvTitle(course.plan),'',body,false);
 }
 /* 草稿 plan（hidden JSON）を仮想課程にして描画に使う */
@@ -3755,7 +3668,9 @@ function termLengthChanged(prefix){
   const r=termApplyLength(termDraftCourse(prefix,c),plan,spec,todayStr(),c);
   if(r.error){ termRevertLengthUi(prefix,plan); toast(r.error); return; }
   termRerender(prefix,termDraftCourse(prefix,c,r.plan));
-  toast('已依新'+(spec.by==='weeks'?'週數':'月數')+'重排，從本期起算'+(r.snapped?'；起日已對齊到週起日 '+termMD(r.snapped):'')+'；按「儲存」後生效');
+  // 期の番号が振り直されるので手動の上限（lims）は引き継がれない。外れたことを知らせる
+  const dropped=Array.isArray(plan.lims)&&plan.lims.length>0;
+  toast('已依新'+(spec.by==='weeks'?'週數':'月數')+'重排，從本期起算'+(r.snapped?'；起日已對齊到週起日 '+termMD(r.snapped):'')+(dropped?'；手動設定的各期上限已清除':'')+'；按「儲存」後生效');
 }
 /* 上限・統計方式が変わったら草稿 plan に反映して描き直す */
 function termSettingChanged(prefix){
@@ -3765,8 +3680,28 @@ function termSettingChanged(prefix){
   const limit=Number(document.getElementById(prefix+'-plan-limit').value);
   if(Number.isInteger(limit)&&limit>=0&&limit<=99) plan.limit=limit;
   const q=document.getElementById(prefix+'-plan-quota');
-  plan.quota=q&&q.value==='month'?'month':'term';
+  const quota=q&&q.value==='month'?'month':'term';
+  // 統計方式（以期／以月）が変わると額度単位のキーが変わるので、手動の上限は外す
+  const dropped=plan.quota!==quota&&Array.isArray(plan.lims)&&plan.lims.length>0;
+  if(plan.quota!==quota) delete plan.lims;
+  plan.quota=quota;
   termRerender(prefix,termDraftCourse(prefix,c,plan));
+  if(dropped) toast('統計方式改變，已清除手動設定的各期上限');
+}
+/* 額度単位の上限欄の編集。空＝自動へ戻す。草稿 plan（hidden）だけを変え、保存は「儲存」で行う。不正な値は欄を戻して toast */
+function termLimChanged(prefix, key){
+  const el=document.getElementById(prefix+'-term-lim-'+key);
+  const c=findCourse(editingCourseId);
+  const plan=termDraftRead(prefix);
+  if(!el||!c||!plan) return;
+  const revert=msg=>{ el.value=el.dataset.prev||''; toast(msg); };
+  const raw=String(el.value).trim();
+  const n=raw===''?null:Number(raw);
+  if(n!==null&&(!Number.isInteger(n)||n<0||n>99)) return revert('上限要是 0～99 的整數');
+  const r=YuiSyncCore.setUnitLimit(termDraftCourse(prefix,c,plan),key,n);
+  if(r.error) return revert(String(r.error).includes('200')?'手動上限超過上限（最多 200 筆）':'這一期的上限無法設定');
+  termRerender(prefix,termDraftCourse(prefix,c,r));
+  toast(n===null?'已回到自動上限，按「儲存」後生效':'上限已改為 '+n+'，按「儲存」後生效');
 }
 /* 統計方式の切替（以期／以月）。hidden <prefix>-plan-quota に持つ */
 function pickTermQuota(prefix, q){
@@ -3847,7 +3782,10 @@ function termDraftPlan(c, draft, today, orig){
     const g=termLengthGuard(base,baseOld,today);
     if(g) return {error:g};
   }
+  // 統計方式が草稿と違えば額度単位のキーが合わないので手動の上限は外し、残りも実在する単位だけに整理する
+  if(plan.quota!==quota) delete plan.lims;
   plan.limit=draft.limit; plan.quota=quota;
+  plan=Y.pruneTermLims(Object.assign({},c,{plan}));
   const errors=Y.validateTermPlan(plan,'plan',c);
   if(errors.length) return {error:termErrorText({error:errors[0]})};
   return {plan};
@@ -3868,7 +3806,10 @@ let planEditingBuy=null;  // 台帳で行内編集中の購入 id（描画用の
 /* 購入台帳（情報行＋購入一覧）。取消ボタンは data-act="pack-cancel"（読み取り専用タブでは遮断される）。
    編集は草稿だけを変えるので data-act なし。pendingEdits＝{id:{d,n,t,m}}、editingId＝行内フォームを開く購入 id */
 function planLedgerHtml(course, pendingCancels, pendingEdits, editingId){
-  const st=YuiSyncCore.packStatus(course,DB.records);
+  // 時間制のチェック（草稿）があればそれに合わせて表示する。入力欄が無い場面（初回描画）は保存済みの plan に従う
+  const ptime=planPtimeOn('md',course);
+  const view=course&&course.plan&&course.plan.kind==='pack'?Object.assign({},course,{plan:Object.assign({},course.plan,{ptime:ptime?true:undefined})}):course;
+  const st=YuiSyncCore.packStatus(view,DB.records);
   if(!st) return '';
   const pend=new Set(pendingCancels||[]);  // 編集中に「取消」を押した草稿（保存まで台帳は変えない）
   const edits=pendingEdits||{};
@@ -3882,7 +3823,7 @@ function planLedgerHtml(course, pendingCancels, pendingEdits, editingId){
     if(live&&editingId===b.id){
       const opts=['g','p'].filter(x=>types.includes(x)||x===orig).map(x=>'<option value="'+x+'"'+(x===t?' selected':'')+'>'+poolName(x)+(types.includes(x)?'':'（已不在課程類型）')+'</option>').join('');
       return '<tr class="editing"><td colspan="5"><div class="time-row"><div><label class="fld" style="margin-top:0">日期</label><input type="date" id="md-be-d" value="'+esc(d)+'"></div>'+
-        '<div><label class="fld" style="margin-top:0">堂數</label><input type="number" id="md-be-n" min="1" max="999" value="'+esc(n)+'"></div></div>'+
+        '<div><label class="fld" style="margin-top:0">'+(ptime?'堂數（個人＝小時）':'堂數')+'</label><input type="number" id="md-be-n" min="0" max="999" step="'+(ptime?'0.5':'1')+'" inputmode="decimal" value="'+esc(n)+'"></div></div>'+
         '<div class="time-row"><div><label class="fld">類型</label><select id="md-be-t">'+opts+'</select></div>'+
         '<div><label class="fld">備註</label><input type="text" id="md-be-m" maxlength="200" value="'+esc(m)+'"></div></div>'+
         '<button type="button" class="mini pack-add" data-be="'+esc(b.id)+'" onclick="planApplyBuyEdit(this.dataset.be)">確定</button> '+
@@ -3891,12 +3832,12 @@ function planLedgerHtml(course, pendingCancels, pendingEdits, editingId){
     const action=b.cancelled?'已取消':(pend.has(b.id)?'將於儲存後取消':
       '<button type="button" class="mini" data-be="'+esc(b.id)+'" onclick="planEditBuy(this.dataset.be)">編輯</button> '+
       '<button type="button" class="mini" data-act="pack-cancel" data-buy="'+esc(b.id)+'" onclick="planCancelBuy(this.dataset.buy)">取消</button>'+(e?'<div class="hint" style="margin:2px 0 0">將於儲存後修改</div>':''));
-    return '<tr'+(b.cancelled||pend.has(b.id)?' class="cancelled"':'')+'><td>'+esc(fmtDate(d))+'</td><td>'+poolName(t)+'</td><td>'+n+' 堂</td><td>'+esc(m)+'</td><td>'+action+'</td></tr>';
+    return '<tr'+(b.cancelled||pend.has(b.id)?' class="cancelled"':'')+'><td>'+esc(fmtDate(d))+'</td><td>'+poolName(t)+'</td><td>'+esc(packBuyAmt(n,ptime&&t==='p'))+'</td><td>'+esc(m)+'</td><td>'+action+'</td></tr>';
   }).join('');
   // 池ごとに 1 行（徽章は各行の末尾）。375 幅で詰まらないようにする
-  const detail=[['g','團體'],['p','個人']].filter(pl=>st[pl[0]].show).map(pl=>'<div style="font-weight:900;margin-top:10px">'+esc(pl[1]+' 剩 '+st[pl[0]].remaining+' 堂（已購 '+st[pl[0]].bought+'・已上 '+st[pl[0]].used+'）')+' '+packBadgeHtml(st,'',pl[0])+'</div>').join('');
+  const detail=[['g','團體'],['p','個人']].filter(pl=>st[pl[0]].show).map(pl=>'<div style="font-weight:900;margin-top:10px">'+esc(pl[1]+' 剩 '+(packHours(st[pl[0]])?(st[pl[0]].remaining<0?'−':'')+packAmt(st[pl[0]],'remaining'):st[pl[0]].remaining+' 堂')+'（'+packTotalsInner(st[pl[0]])+'）')+' '+packBadgeHtml(st,'',pl[0])+'</div>').join('');
   return detail+
-    (rows?'<label class="fld">購買紀錄</label><table><tr><th>日期</th><th>類型</th><th>堂數</th><th>備註</th><th>操作</th></tr>'+rows+'</table>':'<p class="hint">還沒有購買紀錄</p>');
+    (rows?'<label class="fld">購買紀錄</label><table><tr><th>日期</th><th>類型</th><th>'+(ptime?'數量':'堂數')+'</th><th>備註</th><th>操作</th></tr>'+rows+'</table>':'<p class="hint">還沒有購買紀錄</p>');
 }
 /* 草稿の購入取消 id 一覧（hidden <prefix>-buy-cancels の JSON）を読む */
 function readBuyCancels(prefix){
@@ -3954,7 +3895,8 @@ function planApplyBuyEdit(buyId){
   const t=document.getElementById('md-be-t').value, m=document.getElementById('md-be-m').value.trim();
   const orig=b.t||YuiSyncCore.buyTypeFor(c);
   if(!YuiSyncCore.validDate(d)){ toast('請選擇購買日期'); return; }
-  if(!Number.isInteger(n)||n<1||n>999){ toast('堂數要是 1～999 的整數'); return; }
+  const amtErr=packBuyAmountError(n,planPtimeOn('md',c)&&t==='p');
+  if(amtErr){ toast(amtErr); return; }
   if(m.length>200){ toast('備註最多 200 字'); return; }
   if(t!==orig&&!((t==='g'||t==='p')&&planTypesFor('md',c).includes(t))){ toast('購買類型不在課程類型內'); return; }
   const edits=readBuyEdits('md');
@@ -3983,6 +3925,36 @@ function planPickBuyType(prefix,t){
   const sel=document.getElementById(prefix+'-buy-type-sel');
   if(sel) sel.value=t;
   document.querySelectorAll('[data-bt-p="'+prefix+'"]').forEach(b=>b.classList.toggle('sel',b.dataset.bt===t));
+  planBuyUnitRefresh(prefix);
+}
+/* 方案編集区で「個人課用時間計算」が有効か。入力欄があればその状態、無ければ course の保存値。
+   課程型態に個人が無いときは欄を隠すだけで、チェックの状態は保つ：型態から個人を外しても、
+   過去の個人課の購入・出席（残数に数え続ける）を堂数として読み替えないため */
+function planPtimeOn(prefix, course){
+  const el=document.getElementById(prefix+'-plan-ptime');
+  if(el) return !!el.checked;
+  return !!(course&&course.plan&&course.plan.kind==='pack'&&course.plan.ptime===true);
+}
+/* 加購欄・低水位の単位表示（堂／小時）を、時間制のチェックと加購の種類に合わせる */
+function planBuyUnitRefresh(prefix){
+  const on=planPtimeOn(prefix);
+  const tEl=document.getElementById(prefix+'-buy-t');
+  const types=planTypesFor(prefix,null);
+  const t=types==='gp'?(tEl&&tEl.value==='p'?'p':'g'):types;
+  const hrs=on&&t==='p';
+  const unit=document.getElementById(prefix+'-buy-unit');
+  if(unit) unit.textContent=hrs?'小時':'堂';
+  const nEl=document.getElementById(prefix+'-buy-n');
+  if(nEl){ nEl.placeholder=hrs?'時數':'堂數'; nEl.step=hrs?'0.5':'1'; }
+  const lowUnit=document.getElementById(prefix+'-plan-low-unit-p');
+  if(lowUnit) lowUnit.textContent=(on?'小時':'堂')+'以下時提醒（個人）';
+}
+/* 「個人課用時間計算」の切替：単位表示・待儲存の加購一覧・台帳・摘要を描き直す（保存は「儲存」で行う） */
+function planPtimeChanged(prefix){
+  planBuyUnitRefresh(prefix);
+  renderBuyDrafts(prefix);
+  if(prefix==='md') planRenderLedgerKeepEdit();
+  if(typeof secRefresh==='function') secRefresh(prefix);
 }
 function addPlanBuyDraft(prefix){
   const n=Number(document.getElementById(prefix+'-buy-n').value);
@@ -3992,7 +3964,8 @@ function addPlanBuyDraft(prefix){
   const tEl=document.getElementById(prefix+'-buy-t');
   const t=types==='gp'?(tEl?tEl.value:'g'):types;
   if((t!=='g'&&t!=='p')||!types.includes(t)){ toast('購買類型不在這門課的類型內'); return false; }
-  if(!Number.isInteger(n)||n<1||n>999){ toast('堂數要是 1～999 的整數'); return false; }
+  const amtErr=packBuyAmountError(n,planPtimeOn(prefix)&&t==='p');
+  if(amtErr){ toast(amtErr); return false; }
   if(!YuiSyncCore.validDate(d)){ toast('請選擇購買日期'); return false; }
   if(m.length>200){ toast('備註最多 200 字'); return false; }
   const holder=document.getElementById(prefix+'-buy-drafts');
@@ -4018,7 +3991,8 @@ function renderBuyDrafts(prefix){
   let list=[];
   try{ const parsed=JSON.parse(document.getElementById(prefix+'-buy-drafts').value); if(Array.isArray(parsed)) list=parsed; }catch(e){}
   const types=planTypesFor(prefix,null);
-  box.innerHTML=list.map((b,i)=>'<div class="buy-draft-row"><span>待儲存：'+esc(fmtDate(b.d))+' '+(b.t==='p'?'個人':'團體')+' +'+b.n+' 堂'+(b.m?'・'+esc(b.m):'')+(types.includes(b.t)?'':'・<b style="color:var(--red)">類型已不符，請移除</b>')+'</span><button type="button" class="mini" onclick="removePlanBuyDraft(\''+prefix+'\','+i+')">✕</button></div>').join('');
+  const ptimeOn=planPtimeOn(prefix);
+  box.innerHTML=list.map((b,i)=>'<div class="buy-draft-row"><span>待儲存：'+esc(fmtDate(b.d))+' '+(b.t==='p'?'個人':'團體')+' +'+esc(packBuyAmt(b.n,ptimeOn&&b.t==='p'))+(b.m?'・'+esc(b.m):'')+(types.includes(b.t)?'':'・<b style="color:var(--red)">類型已不符，請移除</b>')+'</span><button type="button" class="mini" onclick="removePlanBuyDraft(\''+prefix+'\','+i+')">✕</button></div>').join('');
 }
 /* 課程型態（團體／個人／兩種）切替後に方案区の pack 部分だけを描き直す。草稿 hidden（buy-drafts／buy-edits／buy-cancels／plan-quota／term-plan）と入力中の値は保持する */
 function planPackTypesChanged(prefix){
@@ -4029,16 +4003,21 @@ function planPackTypesChanged(prefix){
   });
   const row=document.getElementById(prefix+'-buy-type-row');
   if(row) row.style.display=types==='gp'?'block':'none';
+  // 「個人課用時間計算」は個人を含む型態のときだけ出す
+  const ptWrap=document.getElementById(prefix+'-plan-ptime-wrap'), ptHint=document.getElementById(prefix+'-plan-ptime-hint');
+  if(ptWrap&&ptWrap.style) ptWrap.style.display=types.includes('p')?'flex':'none';
+  if(ptHint&&ptHint.style) ptHint.style.display=types.includes('p')?'block':'none';
   const tEl=document.getElementById(prefix+'-buy-t');
   if(tEl){ planPickBuyType(prefix,types==='gp'?(tEl.value==='p'?'p':'g'):types); }
   renderBuyDrafts(prefix);
-  if(prefix==='md'){
-    // 台帳を描き直すと行内編集中の入力（未確定）が消えるため、描画前に退避して描画後に戻す（展開状態 planEditingBuy は維持される）
-    const keep={};
-    if(planEditingBuy) ['d','n','t','m'].forEach(k=>{ const el=document.getElementById('md-be-'+k); if(el) keep[k]=el.value; });
-    planRenderLedger();
-    Object.keys(keep).forEach(k=>{ const el=document.getElementById('md-be-'+k); if(el) el.value=keep[k]; });
-  }
+  if(prefix==='md') planRenderLedgerKeepEdit();
+}
+/* 台帳を描き直す。行内編集中の入力（未確定）が消えないよう、描画前に退避して描画後に戻す（展開状態 planEditingBuy は維持される） */
+function planRenderLedgerKeepEdit(){
+  const keep={};
+  if(planEditingBuy) ['d','n','t','m'].forEach(k=>{ const el=document.getElementById('md-be-'+k); if(el) keep[k]=el.value; });
+  planRenderLedger();
+  Object.keys(keep).forEach(k=>{ const el=document.getElementById('md-be-'+k); if(el) el.value=keep[k]; });
 }
 /* 方案の草稿を読む。方案区が無いフォーム（要素なし）は null＝呼び出し側は plan／buys を一切変えない */
 function readPlanDraft(prefix){
@@ -4055,7 +4034,7 @@ function readPlanDraft(prefix){
   const termPlan=termDraftRead(prefix);
   const quotaText=val('quota');
   return {kind:kindEl.value||'none', by:val('by')==='weeks'?'weeks':'month', months:Number(val('months')), weeks:Number(val('weeks')), limit:Number(val('limit')), quota:quotaText==='month'?'month':'term', start:val('start'), since:val('since'), low:{g:Number(val('low-g')),p:Number(val('low-p'))},
-    init:{g:null,p:null}, buyDrafts, buyCancels:readBuyCancels(prefix), buyEdits:readBuyEdits(prefix), types:planTypesFor(prefix,null), plan:termPlan};
+    init:{g:null,p:null}, buyDrafts, buyCancels:readBuyCancels(prefix), buyEdits:readBuyEdits(prefix), types:planTypesFor(prefix,null), plan:termPlan, ptime:planPtimeOn(prefix)};
 }
 /* 草稿の検証。エラー文言か ''（null＝方案区なしは ''） */
 function validatePlanDraft(draft, course, today, orig){
@@ -4095,19 +4074,32 @@ function validatePlanDraft(draft, course, today, orig){
     }
     for(const b of draft.buyDrafts||[]){
       if((b.t!=='g'&&b.t!=='p')||!types.includes(b.t)) return '加購的類型不在課程類型內';
-      if(!Number.isInteger(b.n)||b.n<1||b.n>999) return '加購堂數要是 1～999 的整數';
+      const amtErr=packBuyAmountError(b.n,!!draft.ptime&&b.t==='p','加購');
+      if(amtErr) return amtErr;
       if(!YuiSyncCore.validDate(b.d)) return '加購的購買日期不正確';
       if(String(b.m||'').length>200) return '加購備註最多 200 字';
     }
     const cancelled=new Set(draft.buyCancels||[]);
     const edits=draft.buyEdits||{};
+    // 時間制を使わない（切った）のに、小数の個人購入（例 11.5）が残っていると堂数として数えられてしまうので止める。
+    // 取消済み・取消予定は除き、編集予定があれば編集後の値で見る
+    if(!draft.ptime){
+      const frac=buys.some(b=>{
+        if(!b||b.cancelled||cancelled.has(b.id)) return false;
+        const e=edits[b.id];
+        const t=e?e.t:(b.t||YuiSyncCore.buyTypeFor(course)), n=e?e.n:b.n;
+        return t==='p'&&!Number.isInteger(n);
+      });
+      if(frac) return '個人課有不是整數的購買紀錄（例如 11.5），請先改成整數或取消那筆，或是保持勾選「個人課用時間計算」';
+    }
     for(const id of Object.keys(edits)){
       const b=buys.find(x=>x&&x.id===id);
       if(!b||b.cancelled||cancelled.has(id)) continue;  // 取消済み・取消予定・存在しない購入の編集は適用時に無視される
       const e=edits[id];
       const orig=b.t||YuiSyncCore.buyTypeFor(course);
       if(!YuiSyncCore.validDate(e.d)) return '編輯的購買日期不正確';
-      if(!Number.isInteger(e.n)||e.n<1||e.n>999) return '編輯的堂數要是 1～999 的整數';
+      const amtErr=packBuyAmountError(e.n,!!draft.ptime&&e.t==='p','編輯的');
+      if(amtErr) return amtErr;
       if(String(e.m||'').length>200) return '編輯的備註最多 200 字';
       if(e.t!==orig&&((e.t!=='g'&&e.t!=='p')||!types.includes(e.t))) return '編輯的類型不在課程類型內';
     }
@@ -4154,6 +4146,7 @@ function applyPlanDraft(c, draft, today, orig){
     b.u=now();
   });
   c.plan={kind:'pack',since:draft.since,low:{g:draft.low.g,p:draft.low.p}};
+  if(draft.ptime) c.plan.ptime=true;  // 個人課を時間で数える（型態に個人が無くても保つ。過去の個人課の帳目の単位を変えない）
   ['g','p'].forEach(t=>{ if(hasInit(t)) c.buys.push({id:uid('b'),u:now(),d:draft.since,n:init[t],t}); });
   (draft.buyDrafts||[]).forEach(b=>{
     const buy={id:uid('b'),u:now(),d:b.d,n:b.n,t:b.t};
@@ -4352,8 +4345,7 @@ function openRecDupChoice(same){
     '</div>'
   );
   const list=document.getElementById('md-dup-list');
-  // 結算標記（quota）の紀錄は編集させない
-  same.forEach(x=>list.appendChild(createRecRow(x,{edit:x.src!=='quota', time:true})));
+  same.forEach(x=>list.appendChild(createRecRow(x,{edit:true, time:true})));
   document.getElementById('md-dup-add').onclick=()=>{ closeModal(); saveRecord(true); };
 }
 /* 紀錄頁のフォーム内容で臨時加課を課表へ予約する（作業欄は扱わない） */
@@ -4475,11 +4467,11 @@ function statPackHtml(course){
   const lines=PACK_POOLS.filter(pl=>st[pl[0]]&&st[pl[0]].show).map(pl=>{
     const ps=st[pl[0]], rem=ps.remaining;
     const cls=rem<=0?'out':(rem<=ps.low?'low':'');
-    const remText=rem>0?'還剩 '+rem+' 堂':(rem===0?'已用完':'超用 '+(-rem)+' 堂');
+    const remText=rem>0?'還剩 '+packAmt(ps,'remaining'):(rem===0?'已用完':'超用 '+packAmt(ps,'remaining'));
     const pct=ps.bought>0?Math.max(0,Math.min(100,Math.round(rem/ps.bought*100))):0;
-    return '<div class="pk-line" data-pool="'+pl[0]+'"><div class="pk-top"><span>🎫 '+pl[1]+'課堂數卡</span><span class="rem'+(cls?' '+cls:'')+'">'+remText+'</span></div>'+
+    return '<div class="pk-line" data-pool="'+pl[0]+'"><div class="pk-top"><span>🎫 '+pl[1]+(packHours(ps)?'課時數卡':'課堂數卡')+'</span><span class="rem'+(cls?' '+cls:'')+'">'+remText+'</span></div>'+
       '<div class="pk-bar"><i style="width:'+pct+'%"></i></div>'+
-      '<div class="pk-sub">買了 '+ps.bought+' 堂 − 已上 '+ps.used+' 堂 ＝ '+(rem>=0?'剩 '+rem:'超用 '+(-rem))+' 堂'+
+      '<div class="pk-sub">買了 '+packAmt(ps,'bought')+' − 已上 '+packAmt(ps,'used')+' ＝ '+(rem>=0?'剩 ':'超用 ')+packAmt(ps,'remaining')+
       '<span class="pk-since">'+(since?'（從 '+esc(since)+' 開始算，到今天為止）':'（到今天為止）')+'</span></div></div>';
   }).join('');
   return lines?'<div class="stat-pack">'+lines+'</div>':'';
@@ -5037,7 +5029,7 @@ function packSinceText(course){
 }
 /* 累計の内訳「（已購 A・已上 N・起算 M/D）」（報表の文面用。統計頁は statPackHtml の式表示を使う） */
 function packTotalsText(pool, sinceText){
-  return '（已購 '+pool.bought+'・已上 '+pool.used+'・起算 '+sinceText+'）';
+  return '（'+packTotalsInner(pool)+'・起算 '+sinceText+'）';
 }
 function reportRecords(key){
   const known=new Set(DB.courses.map(c=>c.id));
@@ -5085,7 +5077,7 @@ function reportText(){
   // 堂数制の課程は末尾に累計の残数を足す（起算日以降の累計で、選択月とは独立）
   const packSt=selectedCourse&&selectedCourse.plan?packInfoFor(selectedCourse.id):null;
   const sinceText=packSt?packSinceText(selectedCourse):'';
-  const packLine=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]].show).map(pl=>'\n🎫 '+pl[1]+'剩餘 '+packSt[pl[0]].remaining+' 堂'+packTotalsText(packSt[pl[0]],sinceText)).join(''):'';
+  const packLine=packSt?[['g','團體'],['p','個人']].filter(pl=>packSt[pl[0]].show).map(pl=>'\n🎫 '+pl[1]+'剩餘 '+(packHours(packSt[pl[0]])?(packSt[pl[0]].remaining<0?'−':'')+packAmt(packSt[pl[0]],'remaining'):packSt[pl[0]].remaining+' 堂')+packTotalsText(packSt[pl[0]],sinceText)).join(''):'';
   return '【'+courseTitle+'】'+range+' 上課紀錄\n\n'+sections.join('\n\n')+'\n─────\n期間合計：'+sum.join('／')+packLine;
 }
 function buildReport(){
@@ -5387,7 +5379,7 @@ function startApp(){
   _started = true;
   load();
   initWriterLock();
-  if(!navigator.locks||!navigator.locks.request){ autoFillMissed(); if(!syncConfigured()) afterSyncHead(); }
+  if(!navigator.locks||!navigator.locks.request){ autoFillMissed(); }
   initStatMonth();
   initHwMonth();
   renderChips();
